@@ -4,6 +4,17 @@
 
 ---
 
+## v0.31 — 百度授权回调改为本机 HTTPS 拦截（彻底绕开 alistgo 回调页）
+
+**修复**
+- 授权窗口启动时在本机 `127.0.0.1:443` 启动临时 HTTPS 回调接收服务：动态生成 `alistgo.com` 自签证书，通过 `--no-proxy-server`、`--host-resolver-rules=MAP alistgo.com 127.0.0.1` 与 `--ignore-certificate-errors-spki-list=<本次证书 SPKI>` 仅让专用授权浏览器把 alistgo.com 指向本机。
+- 百度授权完成后重定向到 `https://alistgo.com/tool/baidu/callback?code=...` 时，请求直接落到本机服务，返回「授权成功」页面并立刻提取 code；**完全不访问外网 alistgo 回调页**（不再出现其转圈/报错）。
+- 保留 DevTools WebSocket `Network.requestWillBeSent` 捕获作为 443 端口不可用时的备用；授权页直接加载（本机拦截成功时无需 about:blank 中转）。
+- 修复系统代理开启时 host-resolver-rules 被代理绕过的问题（授权窗口不经系统代理）。
+- 新增本地 HTTPS 回调拦截单元测试；全套 **119 个测试全部通过**。
+
+---
+
 ## v0.30 — 修复百度授权回调页长时间转圈/报错 + 初始化向导支持选择同步策略
 
 **修复**

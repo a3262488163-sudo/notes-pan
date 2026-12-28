@@ -1,7 +1,9 @@
+import ssl
 import tempfile
 import threading
 import time
 import unittest
+import urllib.request
 import zipfile
 from pathlib import Path
 from types import SimpleNamespace
@@ -501,6 +503,24 @@ class TestSetupWizard(unittest.TestCase):
             self.assertIn(doc_b, cloud_ids)
         finally:
             server.stop()
+
+    def test_local_https_callback_intercept_extracts_code(self):
+        from notespan.app import BaiduBrowserSession
+        tmp = self.root / "cb"
+        s = BaiduBrowserSession("https://example.invalid/auth", tmp / "profile", timeout=5)
+        if not s._start_local_callback():
+            self.skipTest("local port 443 unavailable")
+        try:
+            ctx = ssl._create_unverified_context()
+            with urllib.request.urlopen(
+                "https://127.0.0.1/tool/baidu/callback?code=HTTPSUNIT12345&state=x",
+                context=ctx, timeout=3,
+            ) as resp:
+                body = resp.read().decode("utf-8")
+            self.assertIn("授权成功", body)
+            self.assertEqual(s.poll_code(), "HTTPSUNIT12345")
+        finally:
+            s.close()
 
 
 if __name__ == "__main__":

@@ -11,6 +11,7 @@ It wraps the sync engine with:
 import argparse
 import base64
 import hashlib
+import http.server
 import io
 import json
 import mimetypes
@@ -19,6 +20,7 @@ import re
 import secrets
 import shutil
 import socket
+import ssl
 import struct
 import subprocess
 import sys
@@ -413,15 +415,101 @@ def _ws_read_frame(sock):
     return opcode, payload
 
 
+def _make_oauth_callback_cert(cert_dir: Path):
+    """Create a short-lived self-signed cert for intercepting alistgo.com locally."""
+    import datetime
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from cryptography.x509.oid import NameOID
+
+    cert_dir.mkdir(parents=True, exist_ok=True)
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "alistgo.com")])
+    now = datetime.datetime.now(datetime.timezone.utc)
+    cert = (
+        x509.CertificateBuilder()
+        .subject_name(name)
+        .issuer_name(name)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - datetime.timedelta(minutes=5))
+        .not_valid_after(now + datetime.timedelta(days=2))
+        .add_extension(
+            x509.SubjectAlternativeName([x509.DNSName("alistgo.com")]),
+            critical=False,
+        )
+        .sign(key, hashes.SHA256())
+    )
+    cert_path = cert_dir / "oauth-callback.crt"
+    key_path = cert_dir / "oauth-callback.key"
+    cert_path.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+    key_path.write_bytes(key.private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.TraditionalOpenSSL,
+        serialization.NoEncryption(),
+    ))
+    spki = key.public_key().public_bytes(
+        serialization.Encoding.DER,
+        serialization.PublicFormat.SubjectPublicKeyInfo,
+    )
+    spki_b64 = base64.b64encode(hashlib.sha256(spki).digest()).decode("ascii")
+    return cert_path, key_path, spki_b64
+
+
+class _LocalCallbackHandler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        session = getattr(self.server, "session", None)
+        code = extract_baidu_code(self.path) if "code=" in self.path else ""
+        if session is not None and code:
+            body = (
+                "<!doctype html><html><head><meta charset='utf-8'>"
+                "<title>授权成功</title></head><body style='font-family:sans-serif;"
+                "padding:40px'><h2>百度网盘授权成功</h2>"
+                "<p>正在返回 notes-pan，可关闭此窗口。</p></body></html>"
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            session._set_captured(code, "https://alistgo.com" + self.path)
+            return
+        body = b"<html><body>notes-pan OAuth callback (waiting for code)</body></html>"
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args):
+        pass
+
+
+class _LocalCallbackServer(http.server.ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+    ssl_context = None
+    session = None
+
+    def get_request(self):
+        sock, addr = super().get_request()
+        return self.ssl_context.wrap_socket(sock, server_side=True), addr
+
+
 class BaiduBrowserSession:
     """Open Edge/Chrome on Baidu's official OAuth page and capture the callback code.
 
-    Uses the browser's DevTools protocol with a dedicated profile dir so the app
-    never touches the user's normal browser.  A WebSocket listener watches
-    Network.requestWillBeSent events, so the authorization code is captured the
-    moment Baidu redirects to the callback URL — even if the AList callback page
-    (alistgo.com) itself hangs or shows an error.  If no Chromium browser is
-    available, falls back to the system browser (manual paste still available).
+    Capture works without relying on the alistgo.com callback page at all:
+      1. A temporary local HTTPS server on 127.0.0.1:443 serves the registered
+         redirect URI host (alistgo.com mapped to 127.0.0.1 in the dedicated
+         browser profile, trusting only our generated cert via SPKI pinning).
+         When Baidu redirects to /tool/baidu/callback?code=..., the request hits
+         our local server directly and the code is captured immediately.
+      2. In parallel a DevTools WebSocket listens to Network.requestWillBeSent
+         before Page.navigate, as a fallback if port 443 is unavailable.
+    If no Chromium browser is available, falls back to the system browser
+    (manual paste still available in the UI).
     """
 
     def __init__(self, auth_url: str, profile_dir, timeout: float = 300.0,
@@ -436,9 +524,69 @@ class BaiduBrowserSession:
         self.edge = _find_edge_exe()
         self._captured_code = None
         self._captured_url = ""
+        self._captured_lock = threading.Lock()
         self._watcher_stop = threading.Event()
         self._watcher_thread = None
         self._ws_sock = None
+        self._callback_server = None
+        self._callback_thread = None
+        self._callback_spki = None
+        self._callback_cert_files = []
+
+    def _set_captured(self, code: str, detail: str = ""):
+        with self._captured_lock:
+            if not self._captured_code:
+                self._captured_code = code
+                self._captured_url = (detail or "")[:800]
+
+    def _start_local_callback(self) -> bool:
+        """Serve https://alistgo.com/tool/baidu/callback locally on 127.0.0.1:443."""
+        try:
+            cert_file, key_file, spki = _make_oauth_callback_cert(self.profile_dir)
+            self._callback_cert_files = [cert_file, key_file]
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            ctx.load_cert_chain(str(cert_file), str(key_file))
+            srv = _LocalCallbackServer(("127.0.0.1", 443), _LocalCallbackHandler)
+            srv.ssl_context = ctx
+            srv.session = self
+            t = threading.Thread(
+                target=srv.serve_forever, kwargs={"poll_interval": 0.1},
+                name="baidu-callback-https", daemon=True,
+            )
+            t.start()
+            self._callback_server = srv
+            self._callback_thread = t
+            self._callback_spki = spki
+            return True
+        except Exception:
+            self._stop_local_callback()
+            return False
+
+    def _stop_local_callback(self):
+        srv = self._callback_server
+        self._callback_server = None
+        if srv is not None:
+            try:
+                srv.shutdown()
+            except Exception:
+                pass
+            try:
+                srv.server_close()
+            except Exception:
+                pass
+        t = self._callback_thread
+        self._callback_thread = None
+        if t is not None and t is not threading.current_thread():
+            try:
+                t.join(timeout=0.5)
+            except Exception:
+                pass
+        for p in self._callback_cert_files:
+            try:
+                Path(p).unlink(missing_ok=True)
+            except Exception:
+                pass
+        self._callback_cert_files = []
 
     def start(self) -> bool:
         """True if a Chromium browser with auto-capture was launched."""
@@ -448,6 +596,7 @@ class BaiduBrowserSession:
         try:
             self.profile_dir.mkdir(parents=True, exist_ok=True)
             self.port = _free_port(9300)
+            intercept = self._start_local_callback()
             args = [
                 self.edge,
                 f"--remote-debugging-port={self.port}",
@@ -455,18 +604,30 @@ class BaiduBrowserSession:
                 "--no-first-run", "--no-default-browser-check",
                 "--remote-allow-origins=*",
                 "--window-size=1100,840",
-            ] + self.extra_args + ["about:blank"]
+            ]
+            if intercept and self._callback_spki:
+                args += [
+                    "--no-proxy-server",
+                    "--host-resolver-rules=MAP alistgo.com 127.0.0.1",
+                    f"--ignore-certificate-errors-spki-list={self._callback_spki}",
+                ]
+                args += self.extra_args + [self.auth_url]
+                navigate_on_connect = False
+            else:
+                args += self.extra_args + ["about:blank"]
+                navigate_on_connect = True
             kwargs = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                           stderr=subprocess.DEVNULL, close_fds=True)
             self.process = subprocess.Popen(args, **kwargs)
             self._watcher_stop.clear()
             self._watcher_thread = threading.Thread(
-                target=self._cdp_watch_loop, args=(self.port,),
+                target=self._cdp_watch_loop, args=(self.port, navigate_on_connect),
                 name="baidu-cdp-watch", daemon=True,
             )
             self._watcher_thread.start()
             return True
         except Exception:
+            self._stop_local_callback()
             webbrowser.open(self.auth_url)
             self.process = None
             self.port = None
@@ -488,7 +649,7 @@ class BaiduBrowserSession:
             return []
         return data if isinstance(data, list) else []
 
-    def _cdp_watch_loop(self, debug_port: int):
+    def _cdp_watch_loop(self, debug_port: int, navigate_on_connect: bool = True):
         """Connect to the auth page target and watch navigation events for code."""
         ws_url = None
         target_id = None
@@ -527,11 +688,7 @@ class BaiduBrowserSession:
                 return False
             if not any(k in text for k in ("url", "request", "alistgo", "oauth", "callback")):
                 return False
-            self._captured_code = m.group(1)
-            try:
-                self._captured_url = text[:800]
-            except Exception:
-                self._captured_url = ""
+            self._set_captured(m.group(1), text[:800])
             if target_id:
                 self.target_id = target_id
             return True
@@ -564,13 +721,13 @@ class BaiduBrowserSession:
                 self._ws_sock = sock
                 _ws_send_frame(sock, 1, json.dumps({"id": 1, "method": "Network.enable"}).encode())
                 _ws_send_frame(sock, 1, json.dumps({"id": 2, "method": "Page.enable"}).encode())
-                # Navigate only after Network.enable is active so the OAuth
-                # redirect (even an instant auto-redirect with saved Baidu
-                # cookies) is captured before the callback page starts loading.
-                _ws_send_frame(sock, 1, json.dumps({
-                    "id": 3, "method": "Page.navigate",
-                    "params": {"url": self.auth_url},
-                }).encode())
+                if navigate_on_connect:
+                    # Fallback path (no local HTTPS interception): navigate only
+                    # after Network.enable so even an instant redirect is captured.
+                    _ws_send_frame(sock, 1, json.dumps({
+                        "id": 3, "method": "Page.navigate",
+                        "params": {"url": self.auth_url},
+                    }).encode())
                 sock.settimeout(0.4)
                 while not self._watcher_stop.is_set() and not self._captured_code:
                     try:
@@ -607,8 +764,9 @@ class BaiduBrowserSession:
                 time.sleep(0.3)
 
     def poll_code(self):
-        if self._captured_code:
-            return self._captured_code
+        with self._captured_lock:
+            if self._captured_code:
+                return self._captured_code
         for t in self._targets():
             url = t.get("url") or ""
             if "code=" in url:
@@ -623,6 +781,7 @@ class BaiduBrowserSession:
 
     def close(self):
         self._watcher_stop.set()
+        self._stop_local_callback()
         sock = self._ws_sock
         if sock is not None:
             try:
