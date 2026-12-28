@@ -15,6 +15,7 @@ import json
 import mimetypes
 import os
 import re
+import secrets
 import shutil
 import socket
 import subprocess
@@ -39,7 +40,7 @@ from .backend import (
 )
 from .search import SearchError, search_workspace
 from .crypto import decrypt_blob, encrypt_blob
-from . import ai_elements, llm, pm, userdb
+from . import ai_elements, llm, onboarding, pm, userdb
 from .hlc import hlc_key
 from .elements import organize_workspace
 from .tables import default_table_content, normalize_table_content
@@ -798,6 +799,16 @@ class AppState:
         self._baidu_auth_thread = None
         self._baidu_account_lock = threading.Lock()
         self.netdisk_blocked = False
+        # first-run setup wizard state
+        self._setup_lock = threading.RLock()
+        self._setup_running = False
+        self._setup_complete = False
+        self._setup_error = ""
+        self._setup_steps = onboarding.initial_steps()
+        self._setup_started_at = None
+        self._setup_finished_at = None
+        self._setup_thread = None
+        self.setup_in_progress = False
 
     # ---------------- status / config ----------------
 
@@ -836,6 +847,7 @@ class AppState:
         st["setup_required"] = not (
             (self.ws_dir / "notes.db").exists() and cfg.get("passphrase_enc")
         )
+        st["setup_running"] = bool(self._setup_running)
         return st
 
     def _current_password(self) -> str:
@@ -974,6 +986,276 @@ class AppState:
         self.wake.set()
         self._refresh_baidu_account_async()
         return True
+
+    # ---------------- first-run setup wizard ----------------
+
+    def _setup_step(self, step_id: str, status: str = None, message: str = None,
+                    log: str = None):
+        with self._setup_lock:
+            for s in self._setup_steps:
+                if s["id"] == step_id:
+                    if status is not None:
+                        s["status"] = status
+                    if message is not None:
+                        s["message"] = message
+                    if log is not None:
+                        s["log"] = log[-4000:]
+                    break
+
+    def setup_status(self) -> dict:
+        with self._setup_lock:
+            steps = [dict(s) for s in self._setup_steps]
+            return {
+                "ok": True,
+                "steps": steps,
+                "running": bool(self._setup_running),
+                "complete": bool(self._setup_complete),
+                "error": self._setup_error,
+                "started_at": self._setup_started_at,
+                "finished_at": self._setup_finished_at,
+                "setup_required": self.public_state().get("setup_required", False),
+                "logged_in": bool(self.logged_in),
+            }
+
+    def start_setup(self, payload: dict) -> dict:
+        """Start (or retry) the first-run setup flow in a background thread."""
+        passphrase = str(payload.get("workspace_passphrase") or "")
+        if len(passphrase) < 6:
+            return {"ok": False, "error": "工作区口令至少 6 位（多设备必须一致）"}
+        with self._setup_lock:
+            if self._setup_running:
+                return {"ok": True, "already_running": True, **self.setup_status()}
+            if self._setup_complete and self.logged_in:
+                return {"ok": False, "error": "初始化已完成，无需重复运行"}
+            self._setup_steps = onboarding.initial_steps()
+            self._setup_running = True
+            self._setup_complete = False
+            self._setup_error = ""
+            self._setup_started_at = time.time()
+            self._setup_finished_at = None
+            self.setup_in_progress = True
+            self._setup_thread = threading.Thread(
+                target=self._setup_runner,
+                args=(passphrase, payload.get("alist_url") or None),
+                name="notespan-setup", daemon=True,
+            )
+            self._setup_thread.start()
+        return {"ok": True, **self.setup_status()}
+
+    def _setup_runner(self, passphrase: str, alist_url=None):
+        current = "env"
+        try:
+            self._setup_step("env", "running", "正在检查运行环境…")
+            checks = onboarding.check_environment(
+                APP_ROOT, self.data_dir,
+                ping_fn=lambda origin: ping_alist(origin, timeout=1.5),
+            )
+            log = "\n".join(
+                ("✓ " if c["ok"] else "✗ ") + c["name"] + "：" + c["detail"]
+                for c in checks
+            )
+            failed = [c for c in checks if not c["ok"]]
+            if failed:
+                msg = "；".join(f"{c['name']}：{c['detail']}" for c in failed)
+                self._setup_step("env", "failed", msg, log)
+                raise onboarding.SetupError(msg)
+            self._setup_step("env", "done", "运行环境检查通过", log)
+
+            current = "deps"
+            self._setup_step("deps", "running", "正在检查依赖组件…")
+
+            def on_download(done: int, total: int):
+                if total > 0:
+                    pct = min(100, int(done * 100 / total))
+                    self._setup_step(
+                        "deps",
+                        message=(f"正在下载 AList：{done / 1048576:.1f} / "
+                                 f"{total / 1048576:.1f} MB（{pct}%）"),
+                    )
+                else:
+                    self._setup_step("deps", message=f"正在下载 AList：{done / 1048576:.1f} MB")
+
+            exe_path, deps_msg = onboarding.ensure_alist_binary(
+                APP_ROOT, url=alist_url, progress=on_download,
+            )
+            self.config["alist_exe"] = str(exe_path)
+            self.config["alist_data"] = str(APP_ROOT / "tools" / "alist" / "data")
+            self._save_config()
+            self._setup_step("deps", "done", deps_msg)
+
+            current = "alist"
+            self._setup_step("alist", "running", "正在初始化本地 AList…")
+            self._setup_step("alist", "done", self._setup_init_alist())
+
+            current = "baidu"
+            self._setup_step("baidu", "running", "正在检查百度网盘关联状态…")
+            self._setup_step("baidu", "done", self._setup_baidu_binding())
+
+            current = "workspace"
+            self._setup_step("workspace", "running", "正在登录并加入云端工作区…")
+            self._setup_step("workspace", "done", self._setup_workspace_sync(passphrase))
+
+            with self._setup_lock:
+                self._setup_complete = True
+                self._setup_error = ""
+            self._update_status(sync="ok", message="初始化完成，已从云端同步全部数据", detail="")
+        except Exception as e:
+            msg = str(e) or e.__class__.__name__
+            with self._setup_lock:
+                self._setup_error = msg
+                for s in self._setup_steps:
+                    if s["id"] == current and s["status"] not in ("done", "skipped"):
+                        if s["status"] != "failed" or not s.get("message"):
+                            s["status"] = "failed"
+                            s["message"] = msg
+                        break
+            self._update_status(sync="error", message=f"初始化失败：{msg}")
+        finally:
+            with self._setup_lock:
+                self._setup_running = False
+                self._setup_finished_at = time.time()
+            self.setup_in_progress = False
+            self.wake.set()
+
+    def _setup_init_alist(self) -> str:
+        origin = "http://127.0.0.1:5244"
+        remote_url = origin + "/dav/baidu/notes-pan"
+        exe = APP_ROOT / "tools" / "alist" / "alist.exe"
+        data_dir = APP_ROOT / "tools" / "alist" / "data"
+        if not exe.is_file():
+            raise onboarding.SetupError(f"未找到 AList 程序：{exe}")
+        password = ""
+        if self.config.get("username") == "admin" and self.config.get("password_enc"):
+            try:
+                password = unprotect_text(self.config["password_enc"])
+            except SecretError:
+                password = ""
+        if not password:
+            password = secrets.token_urlsafe(18)
+        self.config.update({
+            "remote_url": remote_url,
+            "username": "admin",
+            "password_enc": protect_text(password),
+            "alist_exe": str(exe),
+            "alist_data": str(data_dir),
+        })
+        self._save_config()
+
+        running = False
+        try:
+            running = ping_alist(origin, timeout=2)
+        except Exception:
+            running = False
+        if running:
+            try:
+                AListClient(origin, timeout=10).login("admin", password)
+            except Exception as e:
+                raise onboarding.SetupError(
+                    "检测到本机 5244 端口已有 AList 在运行，但管理员密码与本程序保存的不一致。"
+                    "请先关闭现有 alist.exe 进程后重试。（" + str(e) + "）"
+                )
+            return "检测到本地 AList 已在运行，管理员登录正常"
+
+        onboarding.set_alist_admin_password(exe, data_dir, password)
+        onboarding.start_alist_process(exe, data_dir)
+        if not onboarding.wait_for_alist(
+            origin, timeout=40, ping_fn=lambda o: ping_alist(o, timeout=1.5)
+        ):
+            tail = onboarding.alist_log_tail(data_dir)
+            detail = f"；日志末尾：{tail}" if tail else ""
+            raise onboarding.SetupError(f"AList 启动超时，请检查端口 5244 是否被占用{detail}")
+        try:
+            AListClient(origin, timeout=10).login("admin", password)
+        except Exception as e:
+            raise onboarding.SetupError(f"AList 管理员登录失败：{e}")
+        return "本地 AList 已初始化并启动（管理员密码已加密保存到本机）"
+
+    def _setup_baidu_binding(self) -> str:
+        remote_url = self.config.get("remote_url", "")
+        username = self.config.get("username", "")
+        password = self._current_password()
+        if not password:
+            raise onboarding.SetupError("没有已保存的网盘服务密码，请重新初始化")
+        probe = probe_remote(remote_url, username, password, timeout=10)
+        if probe["kind"] == "auth":
+            raise onboarding.SetupError(
+                "本地 AList 管理员登录失败：" + (probe.get("message") or "")
+            )
+        if probe["kind"] == "ok":
+            acct = self.config.get("baidu_account") or {}
+            name = acct.get("baidu_name")
+            try:
+                self._fetch_baidu_account()
+                acct = self.config.get("baidu_account") or acct
+                name = acct.get("baidu_name") or name
+            except Exception:
+                pass
+            return f"百度网盘已关联{f'（{name}）' if name else ''}，目标目录就绪"
+
+        res = self._start_baidu_auth_common(require_login=False)
+        if not res.get("ok"):
+            raise onboarding.SetupError(res.get("error") or "启动百度授权失败")
+        deadline = time.time() + 330
+        while time.time() < deadline and not self.stop_evt.is_set():
+            ra = self.get_reauth_status()
+            state = ra.get("state")
+            if state == "waiting":
+                self._setup_step(
+                    "baidu", message=ra.get("message") or "等待在百度授权窗口完成登录…"
+                )
+            elif state == "success":
+                break
+            elif state == "error":
+                raise onboarding.SetupError(ra.get("message") or "百度授权失败")
+            time.sleep(0.4)
+        else:
+            raise onboarding.SetupError(
+                "等待百度授权超时，请点击重试（若浏览器已关闭，重试会重新打开授权页）"
+            )
+        last = None
+        for _ in range(20):
+            last = probe_remote(remote_url, username, password, timeout=10)
+            if last["kind"] == "ok":
+                break
+            if last["kind"] == "auth":
+                raise onboarding.SetupError(
+                    "本地 AList 管理员登录失败：" + (last.get("message") or "")
+                )
+            time.sleep(0.5)
+        if not last or last.get("kind") != "ok":
+            detail = (last or {}).get("detail") or (last or {}).get("message") or ""
+            raise onboarding.SetupError(f"百度授权成功，但无法访问网盘目录：{detail}")
+        acct = self.config.get("baidu_account") or {}
+        name = acct.get("baidu_name")
+        return f"已关联百度网盘{f'（{name}）' if name else ''}，目录 /baidu/notes-pan 就绪"
+
+    def _setup_workspace_sync(self, passphrase: str) -> str:
+        password = self._current_password()
+        res = self.login({
+            "remote_url": self.config.get("remote_url", ""),
+            "username": self.config.get("username", ""),
+            "password": password,
+            "workspace_passphrase": passphrase,
+        })
+        if not res.get("ok"):
+            raise onboarding.SetupError(res.get("error") or "登录工作区失败")
+        if not self.logged_in or self.engine is None or self.ws is None:
+            raise onboarding.SetupError("登录工作区失败：未建立同步引擎")
+        self._setup_step("workspace", message="正在从云端拉取全部文档与元数据…")
+        self._pull_once()
+        st = self.public_state()
+        if st.get("sync") != "ok":
+            detail = st.get("detail") or st.get("message") or "拉取失败"
+            raise onboarding.SetupError(f"拉取云端数据失败：{detail}")
+        self.manual_request = False
+        self.snapshot_request = False
+        try:
+            n = len(self.ws.list_docs())
+        except Exception:
+            n = 0
+        if n:
+            return f"工作区已就绪，已同步 {n} 篇文档及全部元数据"
+        return "工作区已就绪（云端暂无文档，可新建笔记后推送）"
 
     # ---------------- login / re-login ----------------
 
@@ -1745,7 +2027,10 @@ class AppState:
     def start_baidu_auth(self) -> dict:
         """Open Baidu's official OAuth page in an app-managed Edge profile and
         auto-capture the callback code (fallback: user pastes the callback URL)."""
-        if not self.logged_in:
+        return self._start_baidu_auth_common(require_login=True)
+
+    def _start_baidu_auth_common(self, require_login: bool = True) -> dict:
+        if require_login and not self.logged_in:
             return {"ok": False, "error": "请先登录网盘服务"}
         if not self._current_password():
             return {"ok": False, "error": "没有已保存的网盘服务密码，请先重新登录"}
@@ -1811,7 +2096,7 @@ class AppState:
 
     def _worker_step(self, now=None):
         """Run one scheduling decision (kept separate so tests can drive it)."""
-        if not self.logged_in:
+        if not self.logged_in or getattr(self, "setup_in_progress", False):
             return
         now = time.time() if now is None else now
         if self.pull_request is not None:
@@ -2930,6 +3215,20 @@ def create_app(state: AppState, static_dir=None) -> Flask:
     @app.get("/api/state")
     def api_state():
         return jsonify(state.public_state())
+
+    @app.get("/api/setup/status")
+    def api_setup_status():
+        return jsonify(state.setup_status())
+
+    @app.post("/api/setup/start")
+    def api_setup_start():
+        try:
+            res = state.start_setup(body())
+        except Exception as e:
+            return err(f"启动初始化失败：{e}", 500)
+        if not res.get("ok"):
+            return err(res.get("error", "启动初始化失败"), 400)
+        return jsonify(res)
 
     @app.post("/api/login")
     def api_login():

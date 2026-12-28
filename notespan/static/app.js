@@ -32,6 +32,11 @@ let notebooks = [];
 let elementsNotebookId = "default";
 let moveDocId = null;
 let docListView = "month";
+let setupData = null;
+let setupPollTimer = null;
+let setupOverlayActive = false;
+let setupManualLogin = false;
+let setupAuthUrlLoaded = false;
 
 async function api(path, opts = {}) {
   const headers = Object.assign({ "Content-Type": "application/json" }, opts.headers || {});
@@ -194,17 +199,24 @@ function renderState(st) {
   }
   prevSyncState = st.sync;
 
-  // login overlay auto-management
+  // first-run setup / login overlay auto-management
   const overlay = $("login-overlay");
   if (st.logged_in) {
     if (!overlay.hidden && !loginManual) hideLogin();
+    setupManualLogin = false;
+    if (setupOverlayActive && setupData && setupData.complete) closeSetup();
     if (!prevLoggedIn) {
       prevLoggedIn = true;
       loadDocs();
     }
   } else {
     prevLoggedIn = false;
-    if (overlay.hidden) openLogin(false);
+    if (st.setup_required && !setupManualLogin) {
+      if (!overlay.hidden) hideLogin();
+      if (!setupOverlayActive) openSetup();
+    } else if (overlay.hidden) {
+      openLogin(false);
+    }
   }
 }
 
@@ -437,6 +449,211 @@ async function triggerSnapshot() {
     toast("已请求生成快照");
   } catch (e) { toast(e.message); }
   refreshState();
+}
+
+/* ---------------- first-run setup wizard ---------------- */
+
+function setupStepLabel(status) {
+  return {
+    pending: "等待中",
+    running: "进行中",
+    done: "已完成",
+    failed: "失败",
+    skipped: "已跳过",
+  }[status] || "等待中";
+}
+
+function renderSetupStatus(data) {
+  setupData = data || {};
+  const steps = setupData.steps || [];
+  const box = $("setup-steps");
+  box.innerHTML = "";
+  let baiduActive = false;
+  steps.forEach((s, idx) => {
+    const row = document.createElement("div");
+    row.className = "setup-step " + (s.status || "pending");
+    const ic = document.createElement("span");
+    ic.className = "setup-step-icon";
+    ic.textContent = s.status === "done" ? "✓"
+      : s.status === "failed" ? "✗"
+      : s.status === "running" ? "●"
+      : s.status === "skipped" ? "—" : "○";
+    const body = document.createElement("div");
+    body.className = "setup-step-body";
+    const title = document.createElement("div");
+    title.className = "setup-step-title";
+    title.textContent = `${idx + 1}. ${s.title || s.id}`;
+    const detail = document.createElement("div");
+    detail.className = "setup-step-detail";
+    detail.textContent = s.detail || "";
+    body.appendChild(title);
+    body.appendChild(detail);
+    if (s.message) {
+      const msg = document.createElement("div");
+      msg.className = "setup-step-msg";
+      msg.textContent = s.message;
+      body.appendChild(msg);
+    }
+    if (s.log && (s.status === "failed" || s.id === "env")) {
+      const log = document.createElement("div");
+      log.className = "setup-step-log";
+      log.textContent = s.log;
+      body.appendChild(log);
+    }
+    const badge = document.createElement("span");
+    badge.className = "setup-step-status";
+    badge.textContent = setupStepLabel(s.status);
+    row.appendChild(ic);
+    row.appendChild(body);
+    row.appendChild(badge);
+    box.appendChild(row);
+    if (s.id === "baidu" && s.status === "running") baiduActive = true;
+  });
+
+  const running = !!setupData.running;
+  const startBtn = $("setup-start");
+  const passph = $("setup-passphrase");
+  const err = $("setup-err");
+  const anyFailed = steps.some((s) => s.status === "failed");
+  if (running) {
+    startBtn.disabled = true;
+    startBtn.textContent = "初始化中…";
+    passph.disabled = true;
+    $("setup-alist-url").disabled = true;
+    err.textContent = "";
+  } else if (setupData.complete) {
+    startBtn.disabled = true;
+    startBtn.textContent = "初始化完成";
+    passph.disabled = true;
+    $("setup-alist-url").disabled = true;
+    err.textContent = "";
+  } else {
+    startBtn.disabled = false;
+    startBtn.textContent = (anyFailed || setupData.error) ? "重试初始化" : "开始初始化并同步";
+    passph.disabled = false;
+    $("setup-alist-url").disabled = false;
+    err.textContent = setupData.error || "";
+  }
+  const waiting = !!(running && baiduActive);
+  $("setup-waiting-hint").hidden = !waiting;
+  $("setup-manual-callback").hidden = !waiting;
+}
+
+function stopSetupPoll() {
+  if (setupPollTimer) {
+    clearTimeout(setupPollTimer);
+    setupPollTimer = null;
+  }
+}
+
+function openSetup() {
+  setupOverlayActive = true;
+  setupManualLogin = false;
+  $("setup-overlay").hidden = false;
+  if (!setupAuthUrlLoaded) {
+    api("/api/baidu/auth-url").then((r) => {
+      if (r.url) $("setup-auth-link").href = r.url;
+      setupAuthUrlLoaded = true;
+    }).catch(() => {});
+  }
+  refreshSetupStatus();
+}
+
+function closeSetup() {
+  setupOverlayActive = false;
+  $("setup-overlay").hidden = true;
+  stopSetupPoll();
+}
+
+async function refreshSetupStatus() {
+  try {
+    const data = await api("/api/setup/status");
+    renderSetupStatus(data);
+    if (data.complete) {
+      stopSetupPoll();
+      closeSetup();
+      toast("初始化完成，已从云端同步全部数据");
+      await refreshState();
+      await loadDocs();
+      return data;
+    }
+    if (data.running) {
+      if (!setupPollTimer) {
+        setupPollTimer = setTimeout(async () => {
+          setupPollTimer = null;
+          await refreshSetupStatus();
+        }, 500);
+      }
+    } else {
+      stopSetupPoll();
+    }
+    return data;
+  } catch (e) {
+    if (setupOverlayActive) {
+      $("setup-err").textContent = "读取初始化状态失败：" + (e.message || e);
+    }
+    return null;
+  }
+}
+
+async function startSetup() {
+  const errEl = $("setup-err");
+  errEl.textContent = "";
+  const passphrase = $("setup-passphrase").value;
+  if (passphrase.length < 6) {
+    errEl.textContent = "工作区口令至少 6 位（多设备必须一致）";
+    return;
+  }
+  const payload = { workspace_passphrase: passphrase };
+  const alistUrl = $("setup-alist-url").value.trim();
+  if (alistUrl) payload.alist_url = alistUrl;
+  const btn = $("setup-start");
+  btn.disabled = true;
+  btn.textContent = "正在启动…";
+  try {
+    const r = await api("/api/setup/start", { method: "POST", body: JSON.stringify(payload) });
+    renderSetupStatus(r);
+    stopSetupPoll();
+    setupPollTimer = setTimeout(async () => {
+      setupPollTimer = null;
+      await refreshSetupStatus();
+    }, 400);
+  } catch (e) {
+    errEl.textContent = e.message || "启动初始化失败";
+    btn.disabled = false;
+    btn.textContent = "开始初始化并同步";
+  }
+}
+
+function setupUseManualLogin() {
+  setupManualLogin = true;
+  closeSetup();
+  openLogin(true);
+}
+
+async function submitSetupBaiduCallback() {
+  const errEl = $("setup-callback-err");
+  errEl.textContent = "";
+  const text = $("setup-callback").value.trim();
+  if (!text) {
+    errEl.textContent = "请粘贴百度回调 URL 或页面内容";
+    return;
+  }
+  try {
+    const r = await api("/api/baidu/exchange", {
+      method: "POST",
+      body: JSON.stringify({ callback_text: text }),
+    });
+    if (!r.ok) {
+      errEl.textContent = r.error || "提交授权码失败";
+      return;
+    }
+    $("setup-callback").value = "";
+    toast("百度授权已提交，正在继续初始化…");
+    refreshSetupStatus();
+  } catch (e) {
+    errEl.textContent = e.message || "提交授权码失败";
+  }
 }
 
 /* ---------------- login modal ---------------- */
@@ -4270,10 +4487,23 @@ window.addEventListener("DOMContentLoaded", () => {
   $("asset-rule-add").addEventListener("click", () => addAssetRuleRow({ suffixes: "", level: "on_demand" }));
 
   $("login-submit").addEventListener("click", submitLogin);
-  $("login-cancel").addEventListener("click", hideLogin);
+  $("login-cancel").addEventListener("click", () => {
+    setupManualLogin = false;
+    hideLogin();
+    if (state && state.setup_required && !state.logged_in) openSetup();
+    refreshState();
+  });
   $("login-overlay").addEventListener("keydown", (ev) => {
     if (ev.key === "Enter" && ev.target.tagName === "INPUT") submitLogin();
   });
+
+  // first-run setup wizard
+  $("setup-start").addEventListener("click", startSetup);
+  $("setup-passphrase").addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter") startSetup();
+  });
+  $("setup-manual-login").addEventListener("click", setupUseManualLogin);
+  $("setup-callback-submit").addEventListener("click", submitSetupBaiduCallback);
 
   $("baidu-submit").addEventListener("click", submitBaidu);
   $("baidu-auto-start").addEventListener("click", startBaiduAuth);

@@ -150,9 +150,11 @@ docs/
   notes-pan.drawio            系统结构图 + 模块图（代码文件映射）+ 数据表与远端存储布局，用 draw.io 打开
   notes-pan-features.drawio   14 张功能时序图（启动初始化/推送/增量拉取/按时间拉取/快照压缩/仅云端生命周期/文档夹/同步策略/冲突/搜索/表格块/项目管理/要素图/百度授权）
   notes-pan-lifecycle.drawio  启动时序图 + 生命周期与运行状态机，用 draw.io 打开
-  TESTING.md                  全部 103 个测试 → 模块/验证点矩阵
+  TESTING.md                  全部 115 个测试 → 模块/验证点矩阵
 models/ner/                  本地训练的中文 NER 模型（cluener2020_crf.model 8.6MB + labels/metrics）
+requirements.txt              Python 运行依赖（Flask/cryptography/zstandard/jieba/python-crfsuite）
 requirements-extract.txt     要素抽取可选依赖（python-crfsuite、jieba 等）
+packaging/                   PyInstaller 打包 spec/入口/构建脚本与便携版说明
 CHANGELOG.md                  v0.1 → v0.11 修改记录（功能、修复、涉及文件、测试数量）
 ```
 
@@ -188,7 +190,7 @@ python packaging/build_portable.py                 # -> dist/notes-pan-win64.zip
 python packaging/build_portable.py --with-alist    # 另出 dist/notes-pan-win64-full.zip（附带 tools/alist/alist.exe）
 ```
 
-`NotesPan.exe` 由 PyInstaller 单文件打包（无控制台窗口，日志写 `logs/notes-pan.log`，资源/模型/静态文件内嵌；数据目录默认为 exe 同级 `app-data/`）。把 zip 解压到另一台 Windows 电脑双击即可运行；多设备同步时在登录页把「网盘地址」填成原电脑局域网地址 `http://<原电脑IP>:5244/dav/baidu/notes-pan`，详见包内 `README.txt` 与 `packaging/README-使用说明.txt`。
+`NotesPan.exe` 由 PyInstaller 单文件打包（无控制台窗口，日志写 `logs/notes-pan.log`，资源/模型/静态文件内嵌；数据目录默认为 exe 同级 `app-data/`）。每台设备都是独立客户端：首次启动显示「首次使用初始化」向导，以进度列表执行 **检查运行环境 → 准备依赖（内置/下载 AList）→ 初始化本机 AList（自动生成管理员密码并加密保存）→ 关联百度网盘（OAuth 授权并创建 BaiduNetdisk 存储）→ 加入云端工作区并拉取全部数据**。新设备只要关联同一个百度网盘账号（同一工作区口令），就能从百度网盘同步所有数据，不依赖局域网中的其他电脑。详见包内 `README.txt` 与 `packaging/README-使用说明.txt`。
 
 ## 测试覆盖
 

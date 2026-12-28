@@ -476,3 +476,27 @@ button.danger:hover { background: #ffe4e4; }
 .asset-rule-row select.asset-rule-level { border: 1px solid var(--border); border-radius: 7px; padding: 5px 6px; font-size: 12.5px; background: #fff; }
 .asset-rule-row button { padding: 4px 8px; font-size: 12px; color: var(--bad); border-color: #f3c2c2; background: var(--bad-bg); }
 .asset-rule-row .rule-hint { font-size: 11px; color: var(--muted); width: 56px; text-align: center; }
+
+/* first-run setup wizard */
+.setup-modal { width: 640px; max-width: 96vw; max-height: 92vh; overflow: auto; }
+.setup-steps { display: flex; flex-direction: column; gap: 8px; margin: 12px 0 14px; }
+.setup-step { display: flex; align-items: flex-start; gap: 10px; padding: 9px 12px; border: 1px solid var(--border); border-radius: 10px; background: #fafbfc; }
+.setup-step.running { border-color: var(--accent); background: var(--accent-soft); }
+.setup-step.done { border-color: #b7e3ca; background: var(--ok-bg); }
+.setup-step.failed { border-color: #f0b8b8; background: var(--bad-bg); }
+.setup-step-icon { width: 18px; text-align: center; font-weight: 700; flex-shrink: 0; line-height: 20px; color: var(--muted); }
+.setup-step.running .setup-step-icon { color: var(--accent); animation: pp-pulse 1s ease-in-out infinite; }
+.setup-step.done .setup-step-icon { color: var(--ok); }
+.setup-step.failed .setup-step-icon { color: var(--bad); }
+.setup-step-body { flex: 1; min-width: 0; }
+.setup-step-title { font-size: 13.5px; font-weight: 600; }
+.setup-step-detail { font-size: 12px; color: var(--muted); margin-top: 2px; }
+.setup-step-msg { font-size: 12px; margin-top: 4px; white-space: pre-wrap; word-break: break-word; color: var(--text); }
+.setup-step.failed .setup-step-msg { color: var(--bad); }
+.setup-step-log { font-size: 11px; color: var(--muted); margin-top: 4px; white-space: pre-wrap; word-break: break-word; }
+.setup-step-status { font-size: 11px; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--border); color: var(--muted); white-space: nowrap; flex-shrink: 0; }
+.setup-step.running .setup-step-status { color: var(--accent); border-color: var(--accent); }
+.setup-step.done .setup-step-status { color: var(--ok); border-color: #b7e3ca; }
+.setup-step.failed .setup-step-status { color: var(--bad); border-color: #f0b8b8; }
+.setup-waiting-hint { margin-top: 10px; padding: 8px 10px; background: var(--warn-bg); border-radius: 8px; }
+.setup-advanced { margin-bottom: 8px; }

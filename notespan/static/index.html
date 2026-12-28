@@ -130,6 +130,45 @@
   </main>
 </div>
 
+<!-- 首次使用初始化向导 -->
+<div class="overlay" id="setup-overlay" hidden>
+  <div class="modal setup-modal">
+    <h2>首次使用初始化</h2>
+    <p class="hint">本程序是独立客户端：会在本机启动网盘服务（AList），关联你的百度网盘账号后，直接从百度网盘同步云端工作区的全部数据，不依赖其他电脑。</p>
+    <div id="setup-steps" class="setup-steps"></div>
+    <div class="setup-form">
+      <label>工作区口令（端到端加密）
+        <input id="setup-passphrase" type="password" autocomplete="off" placeholder="至少 6 位；已有工作区请填原口令（多设备必须一致）" />
+      </label>
+      <details class="manual-details setup-advanced">
+        <summary>高级选项</summary>
+        <label>AList 下载地址（默认官方 GitHub Release，可留空）
+          <input id="setup-alist-url" placeholder="https://github.com/AlistGo/alist/releases/..." />
+        </label>
+      </details>
+      <div class="err" id="setup-err"></div>
+      <div class="modal-actions">
+        <button id="setup-manual-login" title="使用已有的 WebDAV / AList 地址手动登录">已有 WebDAV？手动登录</button>
+        <span class="spacer"></span>
+        <button id="setup-start" class="primary">开始初始化并同步</button>
+      </div>
+      <div id="setup-waiting-hint" class="hint setup-waiting-hint" hidden>
+        正在等待百度授权完成… 如果授权窗口没有弹出，可直接打开
+        <a id="setup-auth-link" href="#" target="_blank" rel="noopener">百度授权页面 ↗</a>，
+        授权后把回调 URL 粘贴到下方手动提交。
+      </div>
+      <details class="manual-details" id="setup-manual-callback" hidden>
+        <summary>手动提交百度授权回调</summary>
+        <textarea id="setup-callback" rows="3" placeholder="粘贴回调 URL 或页面内容（包含 code=...）"></textarea>
+        <div class="err" id="setup-callback-err"></div>
+        <div class="modal-actions">
+          <button id="setup-callback-submit">提交授权码</button>
+        </div>
+      </details>
+    </div>
+  </div>
+</div>
+
 <!-- 登录 / 重新登录 -->
 <div class="overlay" id="login-overlay" hidden>
   <div class="modal">

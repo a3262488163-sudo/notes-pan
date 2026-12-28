@@ -4,6 +4,28 @@
 
 ---
 
+## v0.29 — 独立客户端首次初始化向导（进度列表）+ Windows 便携版打包
+
+**新增**
+- 首次使用初始化向导（`GET /api/setup/status`、`POST /api/setup/start`），以进度列表展示：
+  1. 检查运行环境（Windows/目录写入权限/Edge/端口 5244）
+  2. 准备依赖组件（`tools/alist/alist.exe` 已内置则跳过；缺失时从 AList 官方 Release 下载 zip 并解压，支持自定义下载地址）
+  3. 初始化本地网盘服务（`alist --data ... admin set` 创建数据目录并设置随机管理员密码，DPAPI 加密保存；启动 AList 并验证管理员登录）
+  4. 关联百度网盘（自动打开百度 OAuth 授权窗口；成功后写入/创建本机 AList 的 `BaiduNetdisk` 存储，必要时创建 `/baidu/notes-pan` 目录；支持手动粘贴回调地址）
+  5. 初始化工作区并同步（加入云端已有工作区或创建新工作区，自动拉取全部文档/文档夹/项目/数据表等云端数据）
+- 新客户端为**完全独立客户端**：每台设备自带本地 AList，用同一百度网盘账号授权、输入同一工作区口令，即可直接从百度网盘同步全部数据，不依赖局域网其他电脑。
+- 向导失败可重试（已完成步骤自动跳过），步骤带状态/消息/日志；旧登录方式保留为「已有 WebDAV？手动登录」。
+
+**打包**
+- `packaging/notes-pan.spec`、`packaging/notes_pan_entry.py`、`packaging/build_portable.py`：PyInstaller 单文件便携 exe（`dist/notes-pan-win64.zip` / `with-alist` 完整版 `notes-pan-win64-full.zip`）。
+- frozen 模式：资源/模型/静态文件从 `_MEIPASS` 读取，数据目录与 AList 默认位于 exe 同级目录；无控制台窗口时日志写 `logs/notes-pan.log`。
+- 文档更新：README、`packaging/README-使用说明.txt`（修正为独立客户端通过百度网盘同步，不再使用局域网地址）。
+
+**测试**
+- 新增 `tests/test_setup.py` 12 个；全套 **115 个全部通过**。
+
+---
+
 ## v0.28 — 文档表格块汇入元数据表视图 + 自定义表格 SQL 控制台（CREATE/SELECT）
 
 **新增**
