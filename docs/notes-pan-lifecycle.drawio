@@ -1,0 +1,294 @@
+<mxfile host="app.diagrams.net">
+  <diagram id="notespan-startup" name="启动时序（冷启动）">
+    <mxGraphModel dx="1500" dy="900" grid="1" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="1560" pageHeight="900" math="0" shadow="0">
+      <root>
+        <mxCell id="0" />
+        <mxCell id="1" parent="0" />
+        <mxCell id="l1" value="用户 / Edge UI（notespan/static/*）" style="swimlane;startSize=28;rounded=1;whiteSpace=wrap;html=1;fillColor=#eef3ff;strokeColor=#8fa8d8;fontStyle=1;" vertex="1" parent="1">
+          <mxGeometry x="20" y="40" width="240" height="800" as="geometry" />
+        </mxCell>
+        <mxCell id="l2" value="主程序进程 pythonw -m notespan.app（app.py）" style="swimlane;startSize=28;rounded=1;whiteSpace=wrap;html=1;fillColor=#eef9f1;strokeColor=#8cc29d;fontStyle=1;" vertex="1" parent="1">
+          <mxGeometry x="280" y="40" width="330" height="800" as="geometry" />
+        </mxCell>
+        <mxCell id="l3" value="后台守护线程（app.py）" style="swimlane;startSize=28;rounded=1;whiteSpace=wrap;html=1;fillColor=#fff8ec;strokeColor=#d8b878;fontStyle=1;" vertex="1" parent="1">
+          <mxGeometry x="630" y="40" width="310" height="800" as="geometry" />
+        </mxCell>
+        <mxCell id="l4" value="AList v3.70 服务（tools/alist）" style="swimlane;startSize=28;rounded=1;whiteSpace=wrap;html=1;fillColor=#f3eefc;strokeColor=#b49bd8;fontStyle=1;" vertex="1" parent="1">
+          <mxGeometry x="960" y="40" width="260" height="800" as="geometry" />
+        </mxCell>
+        <mxCell id="l5" value="百度云 / 开放平台" style="swimlane;startSize=28;rounded=1;whiteSpace=wrap;html=1;fillColor=#eef6fb;strokeColor=#8fb8d0;fontStyle=1;" vertex="1" parent="1">
+          <mxGeometry x="1240" y="40" width="290" height="800" as="geometry" />
+        </mxCell>
+
+        <mxCell id="u1" value="用户操作：双击 start_notes.bat&lt;br>或浏览器打开 http://127.0.0.1:8765" style="rounded=1;whiteSpace=wrap;html=1;align=left;verticalAlign=top;spacingLeft=8;spacingTop=4;fontSize=12;" vertex="1" parent="l1">
+          <mxGeometry x="15" y="50" width="210" height="95" as="geometry" />
+        </mxCell>
+        <mxCell id="u2" value="首次/重新登录：弹窗填 网盘地址+账号+密码(+工作区口令)&lt;br>POST /api/login" style="rounded=1;whiteSpace=wrap;html=1;align=left;verticalAlign=top;spacingLeft=8;spacingTop=4;fontSize=12;" vertex="1" parent="l1">
+          <mxGeometry x="15" y="190" width="210" height="105" as="geometry" />
+        </mxCell>
+        <mxCell id="u3" value="每 2 秒轮询 GET /api/state&lt;br>渲染状态胶囊/横幅/冲突计数&lt;br>按钮：推送·拉取·搜索·冲突处理·设置·退出" style="rounded=1;whiteSpace=wrap;html=1;align=left;verticalAlign=top;spacingLeft=8;spacingTop=4;fontSize=12;" vertex="1" parent="l1">
+          <mxGeometry x="15" y="360" width="210" height="120" as="geometry" />
+        </mxCell>
+        <mxCell id="u4" value="本机已有 app-data/config.json：&lt;br>无需输入 → 自动登录进入笔记界面" style="rounded=1;whiteSpace=wrap;html=1;align=left;verticalAlign=top;spacingLeft=8;spacingTop=4;fontSize=12;" vertex="1" parent="l1">
+          <mxGeometry x="15" y="540" width="210" height="100" as="geometry" />
+        </mxCell>
+
+        <mxCell id="p1" value="main()：AppState(data_dir) 读 config.json&lt;br>→ create_app（Flask 路由）→ _free_port(8765)&lt;br>→ start_worker() → Edge --app 打开窗口&lt;br>（同时起后台线程服务 /api/*）" style="rounded=1;whiteSpace=wrap;html=1;align=left;verticalAlign=top;spacingLeft=8;spacingTop=4;fontSize=12;" vertex="1" parent="l2">
+          <mxGeometry x="15" y="45" width="300" height="105" as="geometry" />
+        </mxCell>
+        <mxCell id="p2" value="boot()（有已保存凭据时）&lt;br>DPAPI 解密 passphrase/password → Workspace.open&lt;br>（SQLite 建表 + 搜索索引版本校验/重建）&lt;br>→ SyncEngine(WebDavBackend) → 若 AList 不通且 exe 存在&lt;br>则 _maybe_autostart_service() → manual_request 推送" style="rounded=1;whiteSpace=wrap;html=1;align=left;verticalAlign=top;spacingLeft=8;spacingTop=4;fontSize=12;" vertex="1" parent="l2">
+          <mxGeometry x="15" y="175" width="300" height="140" as="geometry" />
+        </mxCell>
+        <mxCell id="p3" value="POST /api/login（无凭据/重登/失效）&lt;br>probe_remote：GET /ping → /api/auth/login&lt;br>→ /api/fs/list /baidu/notes-pan（验证百度存储）&lt;br>远端有 meta/key.enc ? Workspace.join : Workspace.create&lt;br>→ DPAPI 保存 config → 起引擎 → wake 推送" style="rounded=1;whiteSpace=wrap;html=1;align=left;verticalAlign=top;spacingLeft=8;spacingTop=4;fontSize=12;" vertex="1" parent="l2">
+          <mxGeometry x="15" y="340" width="300" height="140" as="geometry" />
+        </mxCell>
+        <mxCell id="p4" value="Flask 请求线程（state.lock 串行 SQLite）&lt;br>/api/docs /blocks /search /conflicts&lt;br>/api/assets/* /push /pull /settings /logout /baidu/*" style="rounded=1;whiteSpace=wrap;html=1;align=left;verticalAlign=top;spacingLeft=8;spacingTop=4;fontSize=12;" vertex="1" parent="l2">
+          <mxGeometry x="15" y="515" width="300" height="105" as="geometry" />
+        </mxCell>
+        <mxCell id="p5" value="失败/恢复分支：&lt;br>AuthExpired→auth_required（只输账号密码重登）&lt;br>NetworkError→offline+自动拉起 AList；BackendError→probe 诊断&lt;br>退出登录 / 退出百度账号 / 重新授权" style="rounded=1;whiteSpace=wrap;html=1;align=left;verticalAlign=top;spacingLeft=8;spacingTop=4;fontSize=12;" vertex="1" parent="l2">
+          <mxGeometry x="15" y="650" width="300" height="115" as="geometry" />
+        </mxCell>
+
+        <mxCell id="t1" value="notespan-sync 线程：_worker_loop&lt;br>每 0.4s 调 _worker_step()" style="rounded=1;whiteSpace=wrap;html=1;align=left;verticalAlign=top;spacingLeft=8;spacingTop=4;fontSize=12;" vertex="1" parent="l3">
+          <mxGeometry x="15" y="45" width="280" height="75" as="geometry" />
+        </mxCell>
+        <mxCell id="t2" value="手动 pull_request 优先 → _pull_once&lt;br>增量（游标+快照）或按时间窗口&lt;br>→ 校验段 → 事务合并 → 冲突副本 → last_pull_at" style="rounded=1;whiteSpace=wrap;html=1;align=left;verticalAlign=top;spacingLeft=8;spacingTop=4;fontSize=12;" vertex="1" parent="l3">
+          <mxGeometry x="15" y="145" width="280" height="105" as="geometry" />
+        </mxCell>
+        <mxCell id="t3" value="_sync_once（推送）&lt;br>engine.push：seal → 上传 logs/dev/*.pack.enc&lt;br>→ 达到阈值自动快照+GC → _upload_pending_assets&lt;br>（按 asset_rules 级别）→ 更新状态 ok" style="rounded=1;whiteSpace=wrap;html=1;align=left;verticalAlign=top;spacingLeft=8;spacingTop=4;fontSize=12;" vertex="1" parent="l3">
+          <mxGeometry x="15" y="275" width="280" height="120" as="geometry" />
+        </mxCell>
+        <mxCell id="t4" value="auto_pull=true 时按 next_pull_at&lt;br>定时 _pull_once（默认关闭→手动）" style="rounded=1;whiteSpace=wrap;html=1;align=left;verticalAlign=top;spacingLeft=8;spacingTop=4;fontSize=12;" vertex="1" parent="l3">
+          <mxGeometry x="15" y="425" width="280" height="75" as="geometry" />
+        </mxCell>
+        <mxCell id="t5" value="baidu-auth 线程（按需）：&lt;br>专用 Edge profile + 调试端口 → 打开百度授权页&lt;br>→ 轮询 /json/list 捕获 code → 换 token → 写回 AList" style="rounded=1;whiteSpace=wrap;html=1;align=left;verticalAlign=top;spacingLeft=8;spacingTop=4;fontSize=12;" vertex="1" parent="l3">
+          <mxGeometry x="15" y="530" width="280" height="105" as="geometry" />
+        </mxCell>
+        <mxCell id="t6" value="baidu-account 线程（按需）：&lt;br>refresh_token 轮换写回 + uinfo&lt;br>→ 更新百度账号显示" style="rounded=1;whiteSpace=wrap;html=1;align=left;verticalAlign=top;spacingLeft=8;spacingTop=4;fontSize=12;" vertex="1" parent="l3">
+          <mxGeometry x="15" y="665" width="280" height="85" as="geometry" />
+        </mxCell>
+
+        <mxCell id="a1" value="alist.exe server --data tools/alist/data&lt;br>监听 127.0.0.1:5244" style="rounded=1;whiteSpace=wrap;html=1;align=left;verticalAlign=top;spacingLeft=8;spacingTop=4;fontSize=12;" vertex="1" parent="l4">
+          <mxGeometry x="12" y="50" width="236" height="90" as="geometry" />
+        </mxCell>
+        <mxCell id="a2" value="WebDAV /dav：&lt;br>PROPFIND / PUT / GET / DELETE&lt;br>同步通道（logs/snapshots/assets/meta）" style="rounded=1;whiteSpace=wrap;html=1;align=left;verticalAlign=top;spacingLeft=8;spacingTop=4;fontSize=12;" vertex="1" parent="l4">
+          <mxGeometry x="12" y="180" width="236" height="115" as="geometry" />
+        </mxCell>
+        <mxCell id="a3" value="管理 API：&lt;br>/api/auth/login · /api/fs/list|mkdir&lt;br>/api/admin/storage get/update/create" style="rounded=1;whiteSpace=wrap;html=1;align=left;verticalAlign=top;spacingLeft=8;spacingTop=4;fontSize=12;" vertex="1" parent="l4">
+          <mxGeometry x="12" y="335" width="236" height="110" as="geometry" />
+        </mxCell>
+        <mxCell id="a4" value="存储 /baidu → BaiduNetdisk 驱动&lt;br>refresh_token / AccessToken&lt;br>（AList 自动续期；退出百度时清空并禁用）" style="rounded=1;whiteSpace=wrap;html=1;align=left;verticalAlign=top;spacingLeft=8;spacingTop=4;fontSize=12;" vertex="1" parent="l4">
+          <mxGeometry x="12" y="485" width="236" height="120" as="geometry" />
+        </mxCell>
+        <mxCell id="a5" value="data/data.db · config.json · log/&lt;br>管理员 admin" style="rounded=1;whiteSpace=wrap;html=1;align=left;verticalAlign=top;spacingLeft=8;spacingTop=4;fontSize=12;" vertex="1" parent="l4">
+          <mxGeometry x="12" y="650" width="236" height="90" as="geometry" />
+        </mxCell>
+
+        <mxCell id="b1" value="百度网盘 /notes-pan（全部密文）：&lt;br>meta/key.enc&lt;br>ws/&lt;ws_id&gt;/logs/&lt;dev&gt;/*.pack.enc&lt;br>ws/&lt;ws_id&gt;/snapshots/*.snap.enc&lt;br>ws/&lt;ws_id&gt;/assets/&lt;sha256&gt;.enc" style="rounded=1;whiteSpace=wrap;html=1;align=left;verticalAlign=top;spacingLeft=8;spacingTop=4;fontSize=12;" vertex="1" parent="l5">
+          <mxGeometry x="15" y="70" width="260" height="150" as="geometry" />
+        </mxCell>
+        <mxCell id="b2" value="百度开放平台：&lt;br>/oauth/2.0/token（code / refresh 换 token）&lt;br>xpan uinfo（账号名/uk）" style="rounded=1;whiteSpace=wrap;html=1;align=left;verticalAlign=top;spacingLeft=8;spacingTop=4;fontSize=12;" vertex="1" parent="l5">
+          <mxGeometry x="15" y="310" width="260" height="115" as="geometry" />
+        </mxCell>
+        <mxCell id="b3" value="回调页 alistgo.com/tool/baidu/callback?code=…&lt;br>页面可能报超时，但地址栏 URL 含 code" style="rounded=1;whiteSpace=wrap;html=1;align=left;verticalAlign=top;spacingLeft=8;spacingTop=4;fontSize=12;" vertex="1" parent="l5">
+          <mxGeometry x="15" y="500" width="260" height="90" as="geometry" />
+        </mxCell>
+
+        <mxCell id="e_u1_p1" value="启动" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;startArrow=none;endArrow=classic;fontSize=11;labelBackgroundColor=default;defaultLabelBackgroundColor=page;labelPlacement=auto;" edge="1" parent="1" source="u1" target="p1">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e_p1_p2" value="boot" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;startArrow=none;endArrow=classic;fontSize=11;labelBackgroundColor=default;defaultLabelBackgroundColor=page;labelPlacement=auto;" edge="1" parent="1" source="p1" target="p2">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e_p1_a1" value="未运行时自动 spawn" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;startArrow=none;endArrow=classic;fontSize=11;dashed=1;labelBackgroundColor=default;defaultLabelBackgroundColor=page;labelPlacement=auto;" edge="1" parent="1" source="p1" target="a1">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e_p2_u3" value="GET /api/state" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;startArrow=none;endArrow=classic;fontSize=11;dashed=1;labelBackgroundColor=default;defaultLabelBackgroundColor=page;labelPlacement=auto;" edge="1" parent="1" source="p2" target="u3">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e_p2_t1" value="start_worker" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;startArrow=none;endArrow=classic;fontSize=11;labelBackgroundColor=default;defaultLabelBackgroundColor=page;labelPlacement=auto;" edge="1" parent="1" source="p2" target="t1">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e_u2_p3" value="POST /api/login" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;startArrow=none;endArrow=classic;fontSize=11;labelBackgroundColor=default;defaultLabelBackgroundColor=page;labelPlacement=auto;" edge="1" parent="1" source="u2" target="p3">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e_p3_a3" value="probe / 管理 API" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;startArrow=none;endArrow=classic;fontSize=11;labelBackgroundColor=default;defaultLabelBackgroundColor=page;labelPlacement=auto;" edge="1" parent="1" source="p3" target="a3">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e_a3_a4" value="存储配置" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;startArrow=none;endArrow=classic;fontSize=11;labelBackgroundColor=default;defaultLabelBackgroundColor=page;labelPlacement=auto;" edge="1" parent="1" source="a3" target="a4">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e_t1_t2" value="有 pull_request" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;startArrow=none;endArrow=classic;fontSize=11;labelBackgroundColor=default;defaultLabelBackgroundColor=page;labelPlacement=auto;" edge="1" parent="1" source="t1" target="t2">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e_t1_t3" value="到推送时机" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;startArrow=none;endArrow=classic;fontSize=11;labelBackgroundColor=default;defaultLabelBackgroundColor=page;labelPlacement=auto;" edge="1" parent="1" source="t1" target="t3">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e_t3_a2" value="WebDAV 上传/读取" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;startArrow=none;endArrow=classic;fontSize=11;labelBackgroundColor=default;defaultLabelBackgroundColor=page;labelPlacement=auto;" edge="1" parent="1" source="t3" target="a2">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e_a2_a4" value="读写存储" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;startArrow=none;endArrow=classic;fontSize=11;labelBackgroundColor=default;defaultLabelBackgroundColor=page;labelPlacement=auto;" edge="1" parent="1" source="a2" target="a4">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e_a4_b1" value="BaiduNetdisk 驱动 /notes-pan" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;startArrow=none;endArrow=classic;fontSize=11;labelBackgroundColor=default;defaultLabelBackgroundColor=page;labelPlacement=auto;" edge="1" parent="1" source="a4" target="b1">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e_t5_b2" value="换 token / uinfo" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;startArrow=none;endArrow=classic;fontSize=11;dashed=1;labelBackgroundColor=default;defaultLabelBackgroundColor=page;labelPlacement=auto;" edge="1" parent="1" source="t5" target="b2">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e_t5_a3" value="写回 refresh_token/存储" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;startArrow=none;endArrow=classic;fontSize=11;dashed=1;labelBackgroundColor=default;defaultLabelBackgroundColor=page;labelPlacement=auto;" edge="1" parent="1" source="t5" target="a3">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e_p3_t1" value="wake 推送" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;startArrow=none;endArrow=classic;fontSize=11;labelBackgroundColor=default;defaultLabelBackgroundColor=page;labelPlacement=auto;" edge="1" parent="1" source="p3" target="t1">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+  <diagram id="notespan-lifecycle" name="生命周期与运行状态机">
+    <mxGraphModel dx="1500" dy="1000" grid="1" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="1560" pageHeight="1000" math="0" shadow="0">
+      <root>
+        <mxCell id="0" />
+        <mxCell id="1" parent="0" />
+
+        <mxCell id="c_life" value="进程与线程生命周期（启动 → 运行 → 退出/重启）" style="swimlane;startSize=28;rounded=1;whiteSpace=wrap;html=1;fillColor=#eef3ff;strokeColor=#8fa8d8;fontStyle=1;" vertex="1" parent="1">
+          <mxGeometry x="20" y="20" width="1520" height="300" as="geometry" />
+        </mxCell>
+        <mxCell id="lc_ui" value="Edge UI 窗口（static/*）&lt;br>每 2s 轮询 /api/state；关闭窗口 ≠ 杀进程" style="rounded=1;whiteSpace=wrap;html=1;align=left;verticalAlign=top;spacingLeft=8;spacingTop=4;fontSize=12;" vertex="1" parent="c_life">
+          <mxGeometry x="25" y="45" width="260" height="80" as="geometry" />
+        </mxCell>
+        <mxCell id="lc_flask" value="主进程 pythonw -m notespan.app&lt;br>Flask 127.0.0.1:8765（主线程 + 请求线程）" style="rounded=1;whiteSpace=wrap;html=1;align=left;verticalAlign=top;spacingLeft=8;spacingTop=4;fontSize=12;" vertex="1" parent="c_life">
+          <mxGeometry x="330" y="45" width="300" height="80" as="geometry" />
+        </mxCell>
+        <mxCell id="lc_sync" value="SyncWorker 守护线程&lt;br>_worker_loop / _worker_step" style="rounded=1;whiteSpace=wrap;html=1;align=left;verticalAlign=top;spacingLeft=8;spacingTop=4;fontSize=12;" vertex="1" parent="c_life">
+          <mxGeometry x="675" y="45" width="250" height="80" as="geometry" />
+        </mxCell>
+        <mxCell id="lc_auth" value="baidu-auth / baidu-account&lt;br>临时守护线程（按需）" style="rounded=1;whiteSpace=wrap;html=1;align=left;verticalAlign=top;spacingLeft=8;spacingTop=4;fontSize=12;" vertex="1" parent="c_life">
+          <mxGeometry x="965" y="45" width="240" height="80" as="geometry" />
+        </mxCell>
+        <mxCell id="lc_alist" value="AList 独立进程&lt;br>alist.exe server :5244" style="rounded=1;whiteSpace=wrap;html=1;align=left;verticalAlign=top;spacingLeft=8;spacingTop=4;fontSize=12;" vertex="1" parent="c_life">
+          <mxGeometry x="1255" y="45" width="230" height="80" as="geometry" />
+        </mxCell>
+        <mxCell id="lc_shutdown" value="退出：结束 pythonw/python → 守护线程退出；SQLite WAL 每次操作已提交；workspace / assets / config 保留；AList 独立存活（需单独结束）" style="rounded=1;whiteSpace=wrap;html=1;align=left;verticalAlign=top;spacingLeft=8;spacingTop=4;fontSize=12;fillColor=#fff8ec;strokeColor=#d8b878;" vertex="1" parent="c_life">
+          <mxGeometry x="25" y="170" width="640" height="80" as="geometry" />
+        </mxCell>
+        <mxCell id="lc_restart" value="再次启动 → boot() 自动登录 → 未完成工作从上持久化状态继续：sealed/failed 段重传、uploaded 资产跳过、applied_cursor/last_hash 继续拉取；默认不自动拉取（auto_pull=false）" style="rounded=1;whiteSpace=wrap;html=1;align=left;verticalAlign=top;spacingLeft=8;spacingTop=4;fontSize=12;fillColor=#eef9f1;strokeColor=#8cc29d;" vertex="1" parent="c_life">
+          <mxGeometry x="690" y="170" width="795" height="80" as="geometry" />
+        </mxCell>
+        <mxCell id="le_ui_flask" value="HTTP JSON /api/*" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;startArrow=classic;endArrow=classic;fontSize=11;labelBackgroundColor=default;defaultLabelBackgroundColor=page;labelPlacement=auto;" edge="1" parent="c_life" source="lc_ui" target="lc_flask">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="le_flask_sync" value="start_worker" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;startArrow=none;endArrow=classic;fontSize=11;labelBackgroundColor=default;defaultLabelBackgroundColor=page;labelPlacement=auto;" edge="1" parent="c_life" source="lc_flask" target="lc_sync">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="le_flask_auth" value="按需创建" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;startArrow=none;endArrow=classic;fontSize=11;dashed=1;labelBackgroundColor=default;defaultLabelBackgroundColor=page;labelPlacement=auto;" edge="1" parent="c_life" source="lc_flask" target="lc_auth">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="le_flask_alist" value="自动拉起 / 管理" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;startArrow=none;endArrow=classic;fontSize=11;dashed=1;labelBackgroundColor=default;defaultLabelBackgroundColor=page;labelPlacement=auto;" edge="1" parent="c_life" source="lc_flask" target="lc_alist">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+
+        <mxCell id="c_state" value="运行状态机（/api/state：sync / auth / netdisk / service）" style="swimlane;startSize=28;rounded=1;whiteSpace=wrap;html=1;fillColor=#f3eefc;strokeColor=#b49bd8;fontStyle=1;" vertex="1" parent="1">
+          <mxGeometry x="20" y="340" width="1520" height="460" as="geometry" />
+        </mxCell>
+        <mxCell id="st_idle" value="idle / 准备同步&lt;br>已登录" style="rounded=1;whiteSpace=wrap;html=1;align=center;verticalAlign=middle;fontSize=12;" vertex="1" parent="c_state">
+          <mxGeometry x="40" y="70" width="180" height="70" as="geometry" />
+        </mxCell>
+        <mxCell id="st_syncing" value="syncing&lt;br>正在推送 / 拉取 / 快照" style="rounded=1;whiteSpace=wrap;html=1;align=center;verticalAlign=middle;fontSize=12;fillColor=#eaf0ff;strokeColor=#8fa8d8;" vertex="1" parent="c_state">
+          <mxGeometry x="300" y="70" width="180" height="70" as="geometry" />
+        </mxCell>
+        <mxCell id="st_ok" value="ok 已同步&lt;br>last_sync_at / last_pull_at" style="rounded=1;whiteSpace=wrap;html=1;align=center;verticalAlign=middle;fontSize=12;fillColor=#eaf8f0;strokeColor=#8cc29d;" vertex="1" parent="c_state">
+          <mxGeometry x="560" y="70" width="210" height="70" as="geometry" />
+        </mxCell>
+        <mxCell id="st_offline" value="offline 离线&lt;br>service=offline/down；本地可编辑&lt;br>3~5 秒重试；AList 可自动拉起" style="rounded=1;whiteSpace=wrap;html=1;align=center;verticalAlign=middle;fontSize=12;fillColor=#fff7e6;strokeColor=#d8b878;" vertex="1" parent="c_state">
+          <mxGeometry x="300" y="220" width="240" height="85" as="geometry" />
+        </mxCell>
+        <mxCell id="st_auth" value="auth_required 登录失效&lt;br>auth=expired；auth_blocked&lt;br>横幅：重新输入账号+密码" style="rounded=1;whiteSpace=wrap;html=1;align=center;verticalAlign=middle;fontSize=12;fillColor=#fff0f0;strokeColor=#d64545;" vertex="1" parent="c_state">
+          <mxGeometry x="640" y="220" width="250" height="90" as="geometry" />
+        </mxCell>
+        <mxCell id="st_netdisk" value="netdisk_expired&lt;br>百度授权失效 / 已退出百度账号&lt;br>netdisk_blocked；弹窗重新授权" style="rounded=1;whiteSpace=wrap;html=1;align=center;verticalAlign=middle;fontSize=12;fillColor=#fff0f0;strokeColor=#d64545;" vertex="1" parent="c_state">
+          <mxGeometry x="1010" y="220" width="290" height="90" as="geometry" />
+        </mxCell>
+        <mxCell id="st_error" value="error 同步出错&lt;br>配额 / 校验失败 / 其他&lt;br>退避后重试" style="rounded=1;whiteSpace=wrap;html=1;align=center;verticalAlign=middle;fontSize=12;fillColor=#fff0f0;strokeColor=#d64545;" vertex="1" parent="c_state">
+          <mxGeometry x="470" y="370" width="230" height="70" as="geometry" />
+        </mxCell>
+        <mxCell id="st_loggedout" value="未登录&lt;br>退出登录后：清网盘密码+百度账号&lt;br>保留本地笔记/工作区口令" style="rounded=1;whiteSpace=wrap;html=1;align=center;verticalAlign=middle;fontSize=12;fillColor=#f7f8fa;strokeColor=#9aa7bd;" vertex="1" parent="c_state">
+          <mxGeometry x="40" y="220" width="220" height="90" as="geometry" />
+        </mxCell>
+        <mxCell id="se_idle_sync" value="推送/拉取/快照请求" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;startArrow=none;endArrow=classic;fontSize=11;labelBackgroundColor=default;defaultLabelBackgroundColor=page;labelPlacement=auto;" edge="1" parent="c_state" source="st_idle" target="st_syncing">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="se_sync_ok" value="成功" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;startArrow=none;endArrow=classic;fontSize=11;labelBackgroundColor=default;defaultLabelBackgroundColor=page;labelPlacement=auto;" edge="1" parent="c_state" source="st_syncing" target="st_ok">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="se_sync_off" value="NetworkError" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;startArrow=none;endArrow=classic;fontSize=11;labelBackgroundColor=default;defaultLabelBackgroundColor=page;labelPlacement=auto;" edge="1" parent="c_state" source="st_syncing" target="st_offline">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="se_sync_auth" value="AuthExpiredError 401" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;startArrow=none;endArrow=classic;fontSize=11;labelBackgroundColor=default;defaultLabelBackgroundColor=page;labelPlacement=auto;" edge="1" parent="c_state" source="st_syncing" target="st_auth">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="se_sync_nd" value="BackendError→probe: netdisk" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;startArrow=none;endArrow=classic;fontSize=11;labelBackgroundColor=default;defaultLabelBackgroundColor=page;labelPlacement=auto;" edge="1" parent="c_state" source="st_syncing" target="st_netdisk">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="se_sync_err" value="Quota / Integrity / 其他" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;startArrow=none;endArrow=classic;fontSize=11;labelBackgroundColor=default;defaultLabelBackgroundColor=page;labelPlacement=auto;" edge="1" parent="c_state" source="st_syncing" target="st_error">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="se_off_retry" value="定时重试成功" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;startArrow=none;endArrow=classic;fontSize=11;dashed=1;labelBackgroundColor=default;defaultLabelBackgroundColor=page;labelPlacement=auto;" edge="1" parent="c_state" source="st_offline" target="st_syncing">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="se_auth_ok" value="POST /api/login 账号+密码" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;startArrow=none;endArrow=classic;fontSize=11;labelBackgroundColor=default;defaultLabelBackgroundColor=page;labelPlacement=auto;" edge="1" parent="c_state" source="st_auth" target="st_ok">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="se_nd_ok" value="重新授权百度(start-auth/粘贴 code)" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;startArrow=none;endArrow=classic;fontSize=11;labelBackgroundColor=default;defaultLabelBackgroundColor=page;labelPlacement=auto;" edge="1" parent="c_state" source="st_netdisk" target="st_ok">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="se_err_retry" value="退避重试" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;startArrow=none;endArrow=classic;fontSize=11;dashed=1;labelBackgroundColor=default;defaultLabelBackgroundColor=page;labelPlacement=auto;" edge="1" parent="c_state" source="st_error" target="st_syncing">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="se_ok_out" value="POST /api/logout 退出登录" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;startArrow=none;endArrow=classic;fontSize=11;labelBackgroundColor=default;defaultLabelBackgroundColor=page;labelPlacement=auto;" edge="1" parent="c_state" source="st_ok" target="st_loggedout">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="se_out_ok" value="登录（账号+密码[+口令]）" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;startArrow=none;endArrow=classic;fontSize=11;labelBackgroundColor=default;defaultLabelBackgroundColor=page;labelPlacement=auto;" edge="1" parent="c_state" source="st_loggedout" target="st_idle">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="se_ok_nd" value="POST /api/baidu/logout 退出百度账号" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;startArrow=none;endArrow=classic;fontSize=11;labelBackgroundColor=default;defaultLabelBackgroundColor=page;labelPlacement=auto;" edge="1" parent="c_state" source="st_ok" target="st_netdisk">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="se_nd_offline" value="offline 时同样可重试" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;startArrow=none;endArrow=classic;fontSize=11;dashed=1;labelBackgroundColor=default;defaultLabelBackgroundColor=page;labelPlacement=auto;" edge="1" parent="c_state" source="st_offline" target="st_ok">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+
+        <mxCell id="c_loop" value="SyncWorker 单次调度 _worker_step(now)（每 0.4s 循环）" style="swimlane;startSize=28;rounded=1;whiteSpace=wrap;html=1;fillColor=#eef9f1;strokeColor=#8cc29d;fontStyle=1;" vertex="1" parent="1">
+          <mxGeometry x="20" y="820" width="1520" height="160" as="geometry" />
+        </mxCell>
+        <mxCell id="w1" value="1. pull_request 非空？&lt;br>→ _pull_once(since_ms, until_ms)" style="rounded=1;whiteSpace=wrap;html=1;align=left;verticalAlign=top;spacingLeft=8;spacingTop=4;fontSize=12;" vertex="1" parent="c_loop">
+          <mxGeometry x="25" y="50" width="260" height="70" as="geometry" />
+        </mxCell>
+        <mxCell id="w2" value="2. 推送时机？manual / snapshot /&lt;br>auto_push 防抖到期 / 定时间隔到期&lt;br>→ _sync_once" style="rounded=1;whiteSpace=wrap;html=1;align=left;verticalAlign=top;spacingLeft=8;spacingTop=4;fontSize=12;" vertex="1" parent="c_loop">
+          <mxGeometry x="335" y="50" width="270" height="70" as="geometry" />
+        </mxCell>
+        <mxCell id="w3" value="3. auto_pull 到期？&lt;br>→ _pull_once（增量）" style="rounded=1;whiteSpace=wrap;html=1;align=left;verticalAlign=top;spacingLeft=8;spacingTop=4;fontSize=12;" vertex="1" parent="c_loop">
+          <mxGeometry x="655" y="50" width="220" height="70" as="geometry" />
+        </mxCell>
+        <mxCell id="w4" value="4. 都不是&lt;br>→ wait 0.4s 再循环" style="rounded=1;whiteSpace=wrap;html=1;align=left;verticalAlign=top;spacingLeft=8;spacingTop=4;fontSize=12;" vertex="1" parent="c_loop">
+          <mxGeometry x="925" y="50" width="170" height="70" as="geometry" />
+        </mxCell>
+        <mxCell id="w5" value="_sync_once 内部：engine.push（seal→上传日志段→自动压缩 GC）&lt;br>→ _upload_pending_assets（按后缀级别）→ 更新状态/next_sync_at" style="rounded=1;whiteSpace=wrap;html=1;align=left;verticalAlign=top;spacingLeft=8;spacingTop=4;fontSize=12;fillColor=#fff8ec;strokeColor=#d8b878;" vertex="1" parent="c_loop">
+          <mxGeometry x="1140" y="45" width="350" height="80" as="geometry" />
+        </mxCell>
+        <mxCell id="we12" value="否" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;startArrow=none;endArrow=classic;fontSize=11;labelBackgroundColor=default;defaultLabelBackgroundColor=page;labelPlacement=auto;" edge="1" parent="c_loop" source="w1" target="w2">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="we23" value="否" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;startArrow=none;endArrow=classic;fontSize=11;labelBackgroundColor=default;defaultLabelBackgroundColor=page;labelPlacement=auto;" edge="1" parent="c_loop" source="w2" target="w3">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="we34" value="否" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;startArrow=none;endArrow=classic;fontSize=11;labelBackgroundColor=default;defaultLabelBackgroundColor=page;labelPlacement=auto;" edge="1" parent="c_loop" source="w3" target="w4">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="we2sync" value="命中" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;startArrow=none;endArrow=classic;fontSize=11;dashed=1;labelBackgroundColor=default;defaultLabelBackgroundColor=page;labelPlacement=auto;" edge="1" parent="c_loop" source="w2" target="w5">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+</mxfile>

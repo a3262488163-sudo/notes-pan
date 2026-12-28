@@ -1,0 +1,45 @@
+{
+  "labels": [
+    "O",
+    "B-address",
+    "I-address",
+    "B-book",
+    "I-book",
+    "B-company",
+    "I-company",
+    "B-game",
+    "I-game",
+    "B-government",
+    "I-government",
+    "B-movie",
+    "I-movie",
+    "B-name",
+    "I-name",
+    "B-organization",
+    "I-organization",
+    "B-position",
+    "I-position",
+    "B-scene",
+    "I-scene"
+  ],
+  "entities": [
+    "address",
+    "book",
+    "company",
+    "game",
+    "government",
+    "movie",
+    "name",
+    "organization",
+    "position",
+    "scene"
+  ],
+  "with_jieba": true,
+  "params": {
+    "c1": 0.1,
+    "c2": 0.1,
+    "max_iter": 150,
+    "no_jieba": false,
+    "limit": 0
+  }
+}

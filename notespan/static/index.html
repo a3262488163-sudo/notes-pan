@@ -1,0 +1,605 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>笔记 · notes-pan</title>
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+<div id="app">
+  <header class="topbar">
+    <div class="brand">笔记<span>notes-pan</span></div>
+    <div class="pills">
+      <span class="pill muted" id="pill-service"><i class="dot"></i><span>连接中</span></span>
+      <span class="pill muted" id="pill-netdisk"><i class="dot"></i><span>网盘</span></span>
+      <span class="pill muted" id="pill-baidu" hidden title="已绑定的百度网盘账号（点击维护授权）"><i class="dot"></i><span>百度账号</span></span>
+      <span class="pill muted" id="pill-sync"><i class="dot"></i><span>同步</span></span>
+      <span class="pill pending" id="pill-pending" hidden></span>
+    </div>
+    <div class="actions">
+      <button id="btn-push" title="上传本地改动（自动同步也只做推送）">推送</button>
+      <button id="btn-pull" title="手动从网盘拉取远端改动（增量或按时间）">拉取</button>
+      <button id="btn-rebuild" title="从云端快照+日志恢复重建仅云端文档（不拉取其他远端改动）">从快照重建</button>
+      <button id="btn-snapshot" title="上传当前全量快照（用于加速恢复/日志压缩）">生成快照</button>
+      <button id="btn-search" title="搜索笔记 (Ctrl+K)">搜索</button>
+      <button id="btn-projects" title="项目管理：项目/里程碑/关联文档/打卡/进度跟进">项目</button>
+      <button id="btn-data-views" title="元数据表视图：文档、文档夹、项目、里程碑、打卡记录">数据表</button>
+      <button id="btn-conflicts" class="conflict-btn" title="拉取冲突处理" hidden>冲突处理 <span id="conflict-badge"></span></button>
+      <button id="btn-settings" title="同步与存储设置（自动/定时/压缩规则）">设置</button>
+      <button id="btn-account" title="重新输入网盘账号密码">账号 / 重新登录</button>
+      <button id="btn-logout" title="退出网盘账号（本地笔记保留）" hidden>退出登录</button>
+    </div>
+  </header>
+
+  <div id="banners" class="banners"></div>
+
+  <main class="layout">
+    <aside class="sidebar">
+      <div class="sidebar-tabs">
+        <button id="tab-docs" class="active">笔记</button>
+        <button id="tab-outline">大纲</button>
+        <button id="tab-sync">同步</button>
+        <button id="tab-elements">要素</button>
+      </div>
+      <div id="pane-docs" class="sidebar-pane">
+        <div class="sidebar-head">
+          <span>笔记本</span>
+          <span class="sidebar-head-btns">
+            <button id="btn-new-notebook" title="新建文档夹（用于归类和按文档夹生成要素图）">＋夹</button>
+            <button id="btn-batch-delete" title="按时间维度批量删除文档或释放本机副本">批量删除</button>
+            <button id="btn-new-doc">＋ 新建笔记</button>
+          </span>
+        </div>
+        <div class="doc-view-toggle">
+          <button id="view-month" class="active" title="按文档创建时间每月分类显示全部文档">按月份</button>
+          <button id="view-folder" title="按文档夹分组显示（文档可属于多个文档夹）">按文档夹</button>
+        </div>
+        <div id="doc-list" class="doc-list"></div>
+      </div>
+      <div id="pane-outline" class="sidebar-pane" hidden>
+        <div class="sidebar-head">
+          <span>文档大纲</span>
+          <span class="muted-hint">点击跳转到对应块</span>
+        </div>
+        <div id="outline-list" class="outline-list"></div>
+      </div>
+      <div id="pane-elements" class="sidebar-pane" hidden>
+        <div class="sidebar-head">
+          <span>要素图（高级）</span>
+          <span class="sidebar-head-btns">
+            <button id="btn-elements-generate" title="调用大模型 API 生成当前文档夹的要素图">生成</button>
+            <button id="btn-elements-refresh" title="刷新显示缓存的要素图">刷新</button>
+          </span>
+        </div>
+        <div class="elements-nb-bar">
+          <label>文档夹 <select id="elements-notebook"></select></label>
+        </div>
+        <div id="elements-view" class="elements-view"></div>
+      </div>
+      <div id="pane-sync" class="sidebar-pane" hidden>
+        <div class="sidebar-head">
+          <span>文档同步状态</span>
+          <button id="btn-sync-refresh">刷新</button>
+        </div>
+        <div id="sync-global-summary" class="sync-global-summary"></div>
+        <div id="sync-overview-list" class="sync-overview-list"></div>
+      </div>
+    </aside>
+    <section class="editor" id="editor">
+      <div id="empty-state" class="empty">
+        <div class="empty-icon">📝</div>
+        <div>选择或新建一篇笔记</div>
+        <div class="empty-sub">数据本地优先存储，通过网盘同步</div>
+      </div>
+      <div id="doc-view" hidden>
+        <input id="doc-title" class="doc-title" placeholder="无标题" maxlength="200" />
+        <div id="blocks" class="blocks"></div>
+        <button id="btn-add-block" class="add-block">＋ 添加段落</button>
+        <div class="editor-toolbar" id="editor-toolbar">
+          <select id="tb-block-type" title="块类型">
+            <option value="paragraph">正文</option>
+            <option value="h1">一级标题</option>
+            <option value="h2">二级标题</option>
+            <option value="h3">三级标题</option>
+            <option value="ul">无序列表</option>
+            <option value="ol">有序列表</option>
+            <option value="quote">引用</option>
+            <option value="code">代码块</option>
+          </select>
+          <span class="tb-sep"></span>
+          <button type="button" id="tb-bold" title="加粗"><b>B</b></button>
+          <button type="button" id="tb-italic" title="斜体"><i>I</i></button>
+          <button type="button" id="tb-underline" title="下划线"><u>U</u></button>
+          <button type="button" id="tb-strike" title="删除线"><s>S</s></button>
+          <button type="button" id="tb-code" title="行内代码"><code>&lt;/&gt;</code></button>
+          <span class="tb-sep"></span>
+          <label class="tb-color" title="文字颜色">文字色<input type="color" id="tb-text-color" value="#e03131" /></label>
+          <label class="tb-color" title="块底色">块底色<input type="color" id="tb-bg-color" value="#fff3bf" /></label>
+          <button type="button" id="tb-bg-clear" title="清除块底色">无底色</button>
+          <button type="button" id="tb-clear-format" title="清除选中文字格式">清除格式</button>
+          <span class="tb-sep"></span>
+          <button type="button" id="tb-insert-file" title="上传文件并在块中插入链接（点击链接时从网盘拉取）">插入文件</button>
+          <button type="button" id="tb-insert-image" title="上传图片并插入块中（支持粘贴图片）">插入图片</button>
+          <button type="button" id="tb-insert-table" title="插入数据库表格块（自定义列/行，单元格可直接编辑）">插入表格</button>
+          <input type="file" id="tb-file-input" hidden />
+          <input type="file" id="tb-image-input" accept="image/*" hidden />
+        </div>
+      </div>
+    </section>
+  </main>
+</div>
+
+<!-- 登录 / 重新登录 -->
+<div class="overlay" id="login-overlay" hidden>
+  <div class="modal">
+    <h2 id="login-title">登录网盘并开始</h2>
+    <p class="hint" id="login-hint">输入网盘服务账号密码；首次使用需设置工作区口令（多设备一致，用于端到端加密）。</p>
+    <label>网盘地址（WebDAV）
+      <input id="login-remote" placeholder="http://127.0.0.1:5244/dav/baidu/notes-pan" />
+    </label>
+    <label>账号
+      <input id="login-user" autocomplete="username" placeholder="admin" />
+    </label>
+    <label>密码
+      <input id="login-pass" type="password" autocomplete="current-password" placeholder="网盘服务密码" />
+    </label>
+    <label id="passphrase-row">工作区口令（端到端加密）
+      <input id="login-passphrase" type="password" autocomplete="off" placeholder="至少 6 位；加入已有工作区时填原口令" />
+    </label>
+    <div class="err" id="login-err"></div>
+    <div class="modal-actions">
+      <button id="login-cancel" hidden>取消</button>
+      <button id="login-submit" class="primary">登录</button>
+    </div>
+  </div>
+</div>
+
+<!-- 百度网盘重新授权 -->
+<div class="overlay" id="baidu-overlay" hidden>
+  <div class="modal wide">
+    <h2>百度网盘账号与授权</h2>
+    <p class="hint" id="baidu-account-hint"></p>
+    <ol class="hint steps">
+      <li>点击「打开百度授权页」，程序会弹出专用授权窗口，用百度账号登录并同意授权（密码只在百度官方页面输入，程序不保存）。</li>
+      <li>授权完成后程序自动捕获回调并更新授权凭证（refresh_token），无需手动操作。</li>
+      <li>如果自动获取失败，可把回调页地址栏 URL 或页面文字粘贴到下方手动提交。</li>
+    </ol>
+    <div class="reauth-auto">
+      <button id="baidu-auto-start" class="primary">打开百度授权页（自动获取授权）</button>
+      <span id="baidu-status" class="reauth-status"></span>
+    </div>
+    <details class="manual-details">
+      <summary>自动获取失败？手动粘贴回调地址</summary>
+      <p class="hint">也可以直接打开 <a id="baidu-auth-link" href="#" target="_blank" rel="noopener">百度授权页面 ↗</a>（授权后把回调 URL/页面文字粘到下面）。</p>
+      <textarea id="baidu-callback" rows="4" placeholder="粘贴回调 URL 或页面内容（包含 code=...）"></textarea>
+      <div class="err" id="baidu-err"></div>
+      <div class="modal-actions">
+        <button id="baidu-submit">提交授权码</button>
+      </div>
+    </details>
+    <div class="modal-actions">
+      <button id="baidu-logout" class="danger" title="清除本机百度授权并停用该存储；本地笔记不受影响">退出百度账号（解除授权）</button>
+      <span class="spacer"></span>
+      <button id="baidu-cancel">关闭</button>
+    </div>
+  </div>
+</div>
+
+<!-- 手动拉取 -->
+<div class="overlay" id="pull-overlay" hidden>
+  <div class="modal">
+    <h2>从网盘拉取</h2>
+    <p class="hint">拉取为手动操作：自动同步只负责推送本机改动。按时间拉取只应用所选时间段内的远端改动，不移动增量游标，适合补拉某一段时间。</p>
+    <label class="radio"><input type="radio" name="pull-mode" value="incremental" checked /> 增量拉取（从上次位置继续，自动采用最新快照）</label>
+    <label class="radio"><input type="radio" name="pull-mode" value="time" /> 按时间拉取（只应用时间段内的远端改动）</label>
+    <div id="pull-time-fields" hidden>
+      <label>开始时间<input type="datetime-local" id="pull-since" /></label>
+      <label>结束时间<input type="datetime-local" id="pull-until" /></label>
+      <div class="quick-times">
+        <button type="button" data-hours="1">最近 1 小时</button>
+        <button type="button" data-hours="24">最近 24 小时</button>
+        <button type="button" data-hours="168">最近 7 天</button>
+      </div>
+    </div>
+    <label class="check"><input type="checkbox" id="pull-rebuild" /> <span id="pull-rebuild-label">拉取并重建：同时从云端重建仅云端文档</span></label>
+    <p class="hint" id="pull-rebuild-hint"></p>
+    <p class="hint" id="pull-info"></p>
+    <div class="err" id="pull-err"></div>
+    <div class="modal-actions">
+      <button id="pull-cancel">取消</button>
+      <button id="pull-submit" class="primary">开始拉取</button>
+    </div>
+  </div>
+</div>
+
+<!-- 设置 -->
+<div class="overlay" id="settings-overlay" hidden>
+  <div class="modal wide">
+    <h2>同步与存储设置</h2>
+    <div class="settings-grid">
+      <h3>推送</h3>
+      <label class="check"><input type="checkbox" id="set-auto-push" /> 自动推送（本地改动自动上传）</label>
+      <label>编辑后延迟推送（秒）<input type="number" id="set-debounce" min="0" step="0.5" /></label>
+      <label>定时推送间隔（秒，0 = 关闭定时）<input type="number" id="set-interval" min="0" step="5" /></label>
+
+      <h3>拉取</h3>
+      <label class="check"><input type="checkbox" id="set-auto-pull" /> 允许自动拉取（默认关闭，手动点「拉取」）</label>
+      <label>自动拉取间隔（秒）<input type="number" id="set-pull-interval" min="10" step="10" /></label>
+      <label>「按时间拉取」默认范围（小时）<input type="number" id="set-pull-hours" min="1" step="1" /></label>
+
+      <h3>日志压缩（避免日志越积越多）</h3>
+      <label class="check"><input type="checkbox" id="set-auto-compact" /> 自动压缩（达到阈值自动生成快照并清理旧日志段）</label>
+      <label>累计多少段后自动压缩<input type="number" id="set-compact-after" min="1" step="1" /></label>
+      <label>旧日志保留小时数<input type="number" id="set-compact-retain" min="0" step="1" /></label>
+      <label>每设备至少保留最新段数<input type="number" id="set-compact-keep" min="0" step="1" /></label>
+
+      <h3>文件 / 图片素材同步级别</h3>
+      <label>默认级别（未匹配到后缀时）
+        <select id="set-asset-default">
+          <option value="auto">auto：随文本自动上传；显示时自动从网盘拉取（图片随文加载）</option>
+          <option value="on_demand">on_demand：推送时上传；点击链接/图片时才从网盘拉取</option>
+          <option value="manual">manual：仅手动点「推送」时上传；点击时拉取</option>
+          <option value="off">off：不同步（仅本机，不推送不拉取）</option>
+        </select>
+      </label>
+      <div class="asset-rules-head">
+        <span>按文件后缀匹配（从上到下，先匹配先生效）</span>
+        <button type="button" id="asset-rule-add">＋ 添加规则</button>
+      </div>
+      <div id="asset-rules"></div>
+
+      <h3>高级功能：大模型要素图（实验，默认关闭）</h3>
+      <label class="check"><input type="checkbox" id="set-llm-enabled" /> 启用大模型要素图（在「要素」页手动生成逻辑/叙事要素与关系图）</label>
+      <label>接口协议
+        <select id="set-llm-provider">
+          <option value="openai">OpenAI 兼容（/chat/completions）</option>
+          <option value="anthropic">Anthropic（/v1/messages）</option>
+        </select>
+      </label>
+      <label>API Base URL（OpenAI 兼容如 https://api.deepseek.com/v1；Anthropic 如 https://api.anthropic.com）<input type="text" id="set-llm-base-url" placeholder="https://api.openai.com/v1" /></label>
+      <label>模型名称（如 deepseek-chat / gpt-4o-mini / claude-sonnet-5-5）<input type="text" id="set-llm-model" placeholder="模型名" /></label>
+      <label>API Key（DPAPI 加密保存在本机，不回显明文）<input type="password" id="set-llm-key" autocomplete="new-password" placeholder="未设置" /></label>
+      <label class="check"><input type="checkbox" id="set-llm-clear-key" /> 清除已保存的 API Key</label>
+      <label>模型调用超时（秒）<input type="number" id="set-llm-timeout" min="5" max="600" step="5" /></label>
+      <div class="llm-test-row">
+        <button type="button" id="btn-llm-test">测试已保存配置</button>
+        <span id="llm-test-status" class="hint"></span>
+      </div>
+    </div>
+    <div class="rule-note">
+      <b>合并规则（固定）：</b>按块合并；已见过对方版本的编辑按先后覆盖；真并发按 HLC 晚者生效；败者写入历史，本机失败的一方生成「冲突副本」块。<br />
+      <b>拉取规则：</b>增量拉取 = 从上次游标继续并自动采用最新快照；按时间拉取 = 只应用所选时间段内的改动，不移动增量游标。<br />
+      <b>压缩规则：</b>自动快照 + 删除被快照覆盖且超过保留时间的旧日志段（每设备保留最新 K 段兜底）。<br />
+      <b>素材级别：</b>auto = 自动上传 + 显示即自动拉取；on_demand = 推送上传 + 点击链接/图片才拉取；manual = 仅手动推送时上传、点击时拉取；off = 不同步。
+    </div>
+    <div class="err" id="settings-err"></div>
+    <div class="modal-actions">
+      <button id="settings-cancel">取消</button>
+      <button id="settings-save" class="primary">保存设置</button>
+    </div>
+  </div>
+</div>
+
+<!-- 搜索笔记 -->
+<div class="overlay" id="search-overlay" hidden>
+  <div class="modal extra-wide search-modal">
+    <h2>搜索笔记</h2>
+    <div class="search-bar">
+      <input id="search-q" placeholder="输入关键词：中文单字/多关键词/英文，Ctrl+K 打开，Enter 搜索" autocomplete="off" />
+      <select id="search-mode" title="查询方式">
+        <option value="fts">全文（分词）</option>
+        <option value="substring">子串精确</option>
+        <option value="regex">正则表达式</option>
+      </select>
+      <button id="search-go" class="primary">搜索</button>
+    </div>
+    <div class="search-filters">
+      <label>范围
+        <select id="search-scope">
+          <option value="all">全部文档</option>
+          <option value="doc">当前文档</option>
+        </select>
+      </label>
+      <label>类型
+        <select id="search-type">
+          <option value="">全部类型</option>
+          <option value="paragraph">段落</option>
+          <option value="heading">标题块</option>
+          <option value="code">代码</option>
+          <option value="quote">引用</option>
+          <option value="doc">文档标题</option>
+        </select>
+      </label>
+      <label>排序
+        <select id="search-sort">
+          <option value="relevance">相关度</option>
+          <option value="time">更新时间最新</option>
+        </select>
+      </label>
+      <label class="inline-check"><input type="checkbox" id="search-conflicts" /> 包含冲突副本</label>
+    </div>
+    <div class="search-time">
+      <span class="time-title">先按时间过滤（块更新时间）：</span>
+      <label>从 <input type="datetime-local" id="search-since" /></label>
+      <label>到 <input type="datetime-local" id="search-until" /></label>
+      <span class="quick-times">
+        <button type="button" data-days="1">最近 1 天</button>
+        <button type="button" data-days="7">最近 7 天</button>
+        <button type="button" data-days="30">最近 30 天</button>
+        <button type="button" data-days="0">全部时间</button>
+      </span>
+    </div>
+    <div id="search-summary" class="search-summary"></div>
+    <div id="search-results" class="search-results"></div>
+    <div class="modal-actions">
+      <button id="search-close">关闭 (Esc)</button>
+    </div>
+  </div>
+</div>
+
+<!-- 拉取冲突处理 -->
+<div class="overlay" id="conflicts-overlay" hidden>
+  <div class="modal extra-wide">
+    <h2>拉取冲突处理 <span id="conflict-total" class="conflict-total"></span></h2>
+    <p class="hint">拉取时如果同一个块在两台设备上被并发修改，系统会保留一个「冲突副本」。请逐条处理：采用原块、采用副本、保留两份（副本转为普通块），或编辑合并结果后写回原块。处理后改动会自动同步。</p>
+    <div id="conflict-list" class="conflict-list"></div>
+    <div class="modal-actions">
+      <button id="conflicts-refresh">刷新</button>
+      <button id="conflicts-close">关闭</button>
+    </div>
+  </div>
+</div>
+
+<!-- 文档级同步策略 -->
+<div class="overlay" id="doc-sync-overlay" hidden>
+  <div class="modal">
+    <h2>文档同步策略</h2>
+    <p class="hint" id="doc-sync-doc-title"></p>
+    <p class="hint" id="doc-sync-global"></p>
+    <label class="radio"><input type="radio" name="doc-sync-mode" value="inherit" checked /> 跟随全局设置</label>
+    <label class="radio"><input type="radio" name="doc-sync-mode" value="debounce" /> 编辑后长间隔同步（停止编辑满 N 秒后再推送）</label>
+    <label>延迟秒数（本模式）<input type="number" id="doc-sync-debounce" min="1" max="86400" step="1" /></label>
+    <label class="radio"><input type="radio" name="doc-sync-mode" value="periodic" /> 仅在线定时同步（有未推送改动且最早已等待 N 秒时推送）</label>
+    <label>定时间隔秒数（本模式）<input type="number" id="doc-sync-interval" min="1" max="86400" step="1" /></label>
+    <label class="radio"><input type="radio" name="doc-sync-mode" value="manual" /> 仅手动推送（不自动触发；点「推送」/「生成快照」时上传）</label>
+    <p class="hint">策略保存在本机（不随笔记同步到其他设备），且只影响「何时触发自动推送」：在线时才会真正上传；一旦自动推送被任一文档触发，会一并封存上传当时所有待推送改动（日志段按设备序号连续打包）。</p>
+    <div class="err" id="doc-sync-err"></div>
+    <div class="modal-actions">
+      <button id="doc-sync-cancel">取消</button>
+      <button id="doc-sync-save" class="primary">保存</button>
+    </div>
+  </div>
+</div>
+
+<!-- 从快照恢复重建（仅云端文档） -->
+<div class="overlay" id="rebuild-overlay" hidden>
+  <div class="modal wide">
+    <h2>从快照恢复重建（仅云端文档）</h2>
+    <p class="hint">只重建已释放的「☁ 仅云端」文档：从云端最新快照 + 后续日志段恢复内容并重建搜索索引，<b>不会拉取其他远端改动</b>。按文档最后更新/释放时间筛选：</p>
+    <div class="search-time batch-time">
+      <label>开始<input type="datetime-local" id="rebuild-since" /></label>
+      <label>结束<input type="datetime-local" id="rebuild-until" /></label>
+      <span class="quick-times">
+        <button type="button" data-hours="24">最近 1 天</button>
+        <button type="button" data-hours="168">最近 7 天</button>
+        <button type="button" data-hours="720">最近 30 天</button>
+        <button type="button" data-before-days="30">早于 30 天</button>
+        <button type="button" data-days="all">全部时间</button>
+      </span>
+    </div>
+    <div id="rebuild-summary" class="batch-summary"></div>
+    <div id="rebuild-list" class="batch-list"></div>
+    <div class="err" id="rebuild-err"></div>
+    <div class="modal-actions">
+      <button id="rebuild-cancel">取消</button>
+      <button id="rebuild-submit" class="primary">重建</button>
+    </div>
+  </div>
+</div>
+
+<!-- 批量删除（按时间维度） -->
+<div class="overlay" id="batch-delete-overlay" hidden>
+  <div class="modal wide">
+    <h2>批量删除文档</h2>
+    <label class="radio"><input type="radio" name="batch-mode" value="evict" checked /> 仅释放本机副本（云端保留，可随时从云端恢复）</label>
+    <label class="radio"><input type="radio" name="batch-mode" value="delete" /> 永久删除（云端和其他设备同步后也会删除，不可恢复）</label>
+    <p class="hint">按文档最后更新时间筛选（只列出本机已有副本的文档）：</p>
+    <div class="search-time batch-time">
+      <label>开始<input type="datetime-local" id="batch-since" /></label>
+      <label>结束<input type="datetime-local" id="batch-until" /></label>
+      <span class="quick-times">
+        <button type="button" data-hours="24">最近 1 天</button>
+        <button type="button" data-hours="168">最近 7 天</button>
+        <button type="button" data-hours="720">最近 30 天</button>
+        <button type="button" data-before-days="30">早于 30 天</button>
+        <button type="button" data-days="all">全部时间</button>
+      </span>
+    </div>
+    <div id="batch-summary" class="batch-summary"></div>
+    <div id="batch-list" class="batch-list"></div>
+    <div class="err" id="batch-err"></div>
+    <div class="modal-actions">
+      <button id="batch-cancel">取消</button>
+      <button id="batch-submit" class="primary">执行</button>
+    </div>
+  </div>
+</div>
+
+<!-- 移动文档到文档夹 -->
+<div class="overlay" id="move-doc-overlay" hidden>
+  <div class="modal">
+    <h2>文档夹归属</h2>
+    <p class="hint" id="move-doc-title"></p>
+    <p class="hint">勾选要加入的文档夹（可多选）；全不选 = 归入默认笔记本。</p>
+    <div id="move-doc-checkboxes" class="folder-checks"></div>
+    <div class="err" id="move-doc-err"></div>
+    <div class="modal-actions">
+      <button id="move-doc-cancel">取消</button>
+      <button id="move-doc-ok" class="primary">保存</button>
+    </div>
+  </div>
+</div>
+
+<!-- 项目管理 -->
+<div class="overlay" id="projects-overlay" hidden>
+  <div class="modal extra-wide projects-modal">
+    <h2>项目管理 <span class="muted-hint">项目 → 里程碑 → 文档 · 打卡与进度跟进</span></h2>
+    <div class="pm-layout">
+      <div class="pm-side">
+        <div class="pm-side-head">
+          <span>项目</span>
+          <button id="pm-new-project">＋ 新建</button>
+        </div>
+        <div id="pm-project-list" class="pm-project-list"></div>
+      </div>
+      <div class="pm-main">
+        <div id="pm-empty" class="el-msg">选择左侧项目，或点「＋ 新建」创建一个项目（例如：研究数学史）。</div>
+        <div id="pm-workspace" hidden>
+          <div class="pm-header">
+            <div class="pm-title-row">
+              <input id="pm-proj-name" class="pm-proj-name" placeholder="项目名称" maxlength="120" />
+              <select id="pm-proj-status">
+                <option value="active">进行中</option>
+                <option value="paused">暂停</option>
+                <option value="done">已完成</option>
+                <option value="archived">归档</option>
+              </select>
+              <button id="pm-proj-save" class="primary">保存项目</button>
+              <button id="pm-proj-delete" class="danger">删除项目</button>
+            </div>
+            <textarea id="pm-proj-desc" class="pm-proj-desc" rows="2" placeholder="项目描述…"></textarea>
+            <div id="pm-summary" class="pm-summary"></div>
+            <div class="pm-actions">
+              <button id="pm-new-milestone">＋ 里程碑</button>
+              <button id="pm-checkin-btn" class="primary">今日打卡</button>
+              <button id="pm-refresh">刷新</button>
+            </div>
+          </div>
+          <div class="pm-section-title">里程碑（数据库表格） <span class="muted-hint" id="pm-ms-count"></span></div>
+          <div class="pm-ms-wrap"><table class="pm-ms-table" id="pm-ms-table"></table></div>
+          <div class="pm-section-title">最近打卡</div>
+          <div id="pm-checkin-list" class="pm-checkin-list"></div>
+        </div>
+      </div>
+    </div>
+    <div class="modal-actions">
+      <button id="projects-close">关闭</button>
+    </div>
+  </div>
+</div>
+
+<!-- 打卡 -->
+<div class="overlay" id="pm-checkin-overlay" hidden>
+  <div class="modal">
+    <h2>打卡</h2>
+    <p class="hint" id="pm-checkin-title"></p>
+    <label>日期<input type="date" id="pm-checkin-date" /></label>
+    <label>关联里程碑（可选）<select id="pm-checkin-ms"></select></label>
+    <label>时长（分钟）<input type="number" id="pm-checkin-minutes" min="0" step="5" value="30" /></label>
+    <label>备注 / 今日进展<textarea id="pm-checkin-note" rows="3" placeholder="今天做了什么、卡在哪里…"></textarea></label>
+    <div class="err" id="pm-checkin-err"></div>
+    <div class="modal-actions">
+      <button id="pm-checkin-cancel">取消</button>
+      <button id="pm-checkin-submit" class="primary">打卡</button>
+    </div>
+  </div>
+</div>
+
+<!-- 里程碑关联文档 -->
+<div class="overlay" id="pm-docs-overlay" hidden>
+  <div class="modal wide">
+    <h2>里程碑关联文档</h2>
+    <p class="hint" id="pm-docs-title"></p>
+    <p class="hint">可多选；仅云端文档也可以关联，点击打开时再从云端恢复。</p>
+    <div id="pm-docs-list" class="folder-checks"></div>
+    <div class="err" id="pm-docs-err"></div>
+    <div class="modal-actions">
+      <button id="pm-docs-cancel">取消</button>
+      <button id="pm-docs-submit" class="primary">保存关联</button>
+    </div>
+  </div>
+</div>
+
+<!-- 元数据表视图 -->
+<div class="overlay" id="data-views-overlay" hidden>
+  <div class="modal extra-wide">
+    <h2>元数据表视图</h2>
+    <div class="data-view-bar">
+      <label>数据源 <select id="data-view-select"></select></label>
+      <span id="data-view-count" class="muted-hint"></span>
+      <span class="spacer"></span>
+      <button id="data-view-to-doc" title="把当前元数据表作为快照导入到当前打开的文档末尾，生成数据库表格块">导入到当前文档为表格块</button>
+    </div>
+    <div id="data-view-table-wrap" class="data-view-wrap"></div>
+    <div class="sql-console">
+      <div class="pm-section-title">SQL 控制台 <span class="muted-hint">基础元数据视图与文档表格块只读；CREATE TABLE / INSERT / UPDATE / DELETE / DROP 仅作用于自定义表（自动同步）</span></div>
+      <textarea id="sql-input" rows="3" placeholder="示例：SELECT * FROM docs  ·  SELECT * FROM 里程碑表  ·  CREATE TABLE books (title TEXT, year INTEGER)  ·  INSERT INTO books VALUES ('几何原本', -300)"></textarea>
+      <div class="sql-actions">
+        <button id="sql-run" class="primary">执行 SQL</button>
+        <button id="sql-schema-btn">查看可用表</button>
+        <span id="sql-status" class="muted-hint"></span>
+      </div>
+      <div id="sql-result" class="sql-result"></div>
+    </div>
+    <div class="modal-actions">
+      <button id="data-view-close">关闭</button>
+    </div>
+  </div>
+</div>
+
+<!-- 表格块导入 CSV/TSV/Markdown -->
+<div class="overlay" id="table-import-overlay" hidden>
+  <div class="modal wide">
+    <h2>导入表格数据</h2>
+    <p class="hint">支持 CSV / TSV / Markdown 表格文本，或选择 CSV/TSV 文件；首行作为列名，自动推断 数字/日期/勾选/进度 列类型。<span id="table-import-target"></span></p>
+    <label>导入方式
+      <select id="table-import-mode">
+        <option value="replace">覆盖当前表</option>
+        <option value="append">追加到当前表（按列名匹配，缺少的列自动新增）</option>
+      </select>
+    </label>
+    <label>粘贴数据<textarea id="table-import-text" rows="8" placeholder="名称,状态,进度&#10;古代数学,进行中,40&#10;微积分诞生,未开始,0"></textarea></label>
+    <label>或选择文件<input type="file" id="table-import-file" accept=".csv,.tsv,.txt,.md" /></label>
+    <div class="err" id="table-import-err"></div>
+    <div class="modal-actions">
+      <button id="table-import-cancel">取消</button>
+      <button id="table-import-ok" class="primary">导入</button>
+    </div>
+  </div>
+</div>
+
+<!-- 要素图放大查看 -->
+<div class="overlay" id="graph-overlay" hidden>
+  <div class="modal wide graph-modal">
+    <h2>要素图 <span id="graph-modal-title" class="muted-hint"></span></h2>
+    <div id="graph-big" class="el-graph-big"></div>
+    <div class="el-graph-legend">
+      <span><i class="dot logic"></i>逻辑要素</span>
+      <span><i class="dot narrative"></i>叙事要素</span>
+      <span class="muted-hint">鼠标悬停节点/连线可看锚点、角色与证据；布局由算法自动生成</span>
+    </div>
+    <div class="modal-actions">
+      <button id="graph-close" class="primary">关闭</button>
+    </div>
+  </div>
+</div>
+
+<div id="progress-panel" class="progress-panel" hidden>
+  <div class="pp-head">
+    <span id="pp-title" class="pp-title">正在同步…</span>
+    <span id="pp-percent" class="pp-percent"></span>
+  </div>
+  <div class="pp-bar"><div id="pp-bar-fill" class="pp-bar-fill"></div></div>
+  <div id="pp-message" class="pp-message"></div>
+  <div id="pp-steps" class="pp-steps"></div>
+  <div class="pp-foot">
+    <span id="pp-detail" class="pp-detail"></span>
+    <span id="pp-elapsed" class="pp-elapsed"></span>
+  </div>
+</div>
+
+<div id="toast" class="toast" hidden></div>
+<script src="/static/app.js"></script>
+</body>
+</html>

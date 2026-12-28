@@ -1,0 +1,9 @@
+# Optional dependencies for element extraction (NER / keywords / vectors / graphs).
+# Main app runs without these (falls back to rules); install to enable model-backed extraction.
+python-crfsuite
+jieba
+# planned for the full extraction pipeline:
+# scikit-learn
+# networkx
+# sympy
+# rapidfuzz

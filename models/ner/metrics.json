@@ -1,0 +1,101 @@
+{
+  "micro": {
+    "precision": 0.7532,
+    "recall": 0.7103,
+    "f1": 0.7311,
+    "gold": 3072,
+    "pred": 2897,
+    "tp": 2182
+  },
+  "macro_f1": 0.7237,
+  "per_label": {
+    "address": {
+      "precision": 0.5819,
+      "recall": 0.5335,
+      "f1": 0.5566,
+      "gold": 373,
+      "pred": 342,
+      "tp": 199
+    },
+    "book": {
+      "precision": 0.8,
+      "recall": 0.6494,
+      "f1": 0.7168,
+      "gold": 154,
+      "pred": 125,
+      "tp": 100
+    },
+    "company": {
+      "precision": 0.7738,
+      "recall": 0.7513,
+      "f1": 0.7624,
+      "gold": 378,
+      "pred": 367,
+      "tp": 284
+    },
+    "game": {
+      "precision": 0.8,
+      "recall": 0.8271,
+      "f1": 0.8133,
+      "gold": 295,
+      "pred": 305,
+      "tp": 244
+    },
+    "government": {
+      "precision": 0.784,
+      "recall": 0.7935,
+      "f1": 0.7887,
+      "gold": 247,
+      "pred": 250,
+      "tp": 196
+    },
+    "movie": {
+      "precision": 0.7347,
+      "recall": 0.7152,
+      "f1": 0.7248,
+      "gold": 151,
+      "pred": 147,
+      "tp": 108
+    },
+    "name": {
+      "precision": 0.7806,
+      "recall": 0.7806,
+      "f1": 0.7806,
+      "gold": 465,
+      "pred": 465,
+      "tp": 363
+    },
+    "organization": {
+      "precision": 0.7784,
+      "recall": 0.7275,
+      "f1": 0.7521,
+      "gold": 367,
+      "pred": 343,
+      "tp": 267
+    },
+    "position": {
+      "precision": 0.8083,
+      "recall": 0.7206,
+      "f1": 0.7619,
+      "gold": 433,
+      "pred": 386,
+      "tp": 312
+    },
+    "scene": {
+      "precision": 0.6527,
+      "recall": 0.5215,
+      "f1": 0.5798,
+      "gold": 209,
+      "pred": 167,
+      "tp": 109
+    }
+  },
+  "params": {
+    "c1": 0.1,
+    "c2": 0.1,
+    "max_iter": 150,
+    "no_jieba": false,
+    "limit": 0
+  },
+  "with_jieba": true
+}
