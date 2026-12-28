@@ -180,6 +180,16 @@ python -m notespan.cli join   D:/ws/B --dev devB --pass secret     --remote http
 PYTHONIOENCODING=utf-8 python -m unittest discover -s tests -v
 ```
 
+## 打包成 Windows 桌面版（便携 exe）
+
+```bash
+python -m pip install pyinstaller
+python packaging/build_portable.py                 # -> dist/notes-pan-win64.zip（约 41MB）
+python packaging/build_portable.py --with-alist    # 另出 dist/notes-pan-win64-full.zip（附带 tools/alist/alist.exe）
+```
+
+`NotesPan.exe` 由 PyInstaller 单文件打包（无控制台窗口，日志写 `logs/notes-pan.log`，资源/模型/静态文件内嵌；数据目录默认为 exe 同级 `app-data/`）。把 zip 解压到另一台 Windows 电脑双击即可运行；多设备同步时在登录页把「网盘地址」填成原电脑局域网地址 `http://<原电脑IP>:5244/dav/baidu/notes-pan`，详见包内 `README.txt` 与 `packaging/README-使用说明.txt`。
+
 ## 测试覆盖
 
 | 用例 | 验证点 |

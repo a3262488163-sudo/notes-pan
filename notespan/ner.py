@@ -7,9 +7,13 @@ model file are missing, callers get `NerUnavailable` and should fall back to
 rule/dictionary candidates.
 """
 import json
+import sys
 from pathlib import Path
 
-BASE_DIR = Path(__file__).resolve().parent.parent
+if getattr(sys, "frozen", False):
+    BASE_DIR = Path(getattr(sys, "_MEIPASS", Path(sys.executable).resolve().parent))
+else:
+    BASE_DIR = Path(__file__).resolve().parent.parent
 DEFAULT_MODEL_DIR = BASE_DIR / "models" / "ner"
 MODEL_FILENAME = "cluener2020_crf.model"
 

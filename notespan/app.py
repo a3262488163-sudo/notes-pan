@@ -18,6 +18,7 @@ import re
 import shutil
 import socket
 import subprocess
+import sys
 import threading
 import time
 import urllib.error
@@ -48,7 +49,14 @@ from .sync import ChainError, SyncEngine
 from .webdav import WebDavBackend
 from .workspace import DEFAULT_NOTEBOOK_ID, DocEvictedError, Workspace, row_to_block, utcnow
 
-BASE_DIR = Path(__file__).resolve().parent.parent
+if getattr(sys, "frozen", False):
+    # PyInstaller bundle: resources live in the extraction dir, writable
+    # app-data / optional tools live next to the executable.
+    APP_ROOT = Path(sys.executable).resolve().parent
+    BASE_DIR = Path(getattr(sys, "_MEIPASS", APP_ROOT))
+else:
+    BASE_DIR = Path(__file__).resolve().parent.parent
+    APP_ROOT = BASE_DIR
 
 BAIDU_CLIENT_ID = "hq9yQ9w9kR4YHj1kyYafLygVocobh7Sf"
 BAIDU_CLIENT_SECRET = "YH2VpZcFJHYNnV6vLfHQXDBhcE7ZChyE"
@@ -458,8 +466,8 @@ def default_config() -> dict:
         "password_enc": "",
         "passphrase_enc": "",
         "dev_id": "",
-        "alist_exe": str(BASE_DIR / "tools" / "alist" / "alist.exe"),
-        "alist_data": str(BASE_DIR / "tools" / "alist" / "data"),
+        "alist_exe": str(APP_ROOT / "tools" / "alist" / "alist.exe"),
+        "alist_data": str(APP_ROOT / "tools" / "alist" / "data"),
         "sync_interval": 30,
         "baidu_account": {},
         "compact_after_segments": 20,
@@ -2898,7 +2906,12 @@ class AppState:
 
 def create_app(state: AppState, static_dir=None) -> Flask:
     app = Flask(__name__, static_folder=None)
-    static_dir = Path(static_dir or (Path(__file__).resolve().parent / "static"))
+    if static_dir:
+        static_dir = Path(static_dir)
+    elif getattr(sys, "frozen", False):
+        static_dir = BASE_DIR / "notespan" / "static"
+    else:
+        static_dir = Path(__file__).resolve().parent / "static"
 
     def err(message, code=400, errcode="error"):
         return jsonify({"ok": False, "error": message, "code": errcode}), code
@@ -3455,10 +3468,29 @@ def _open_window(url: str):
     webbrowser.open(url)
 
 
+def _setup_frozen_stdio():
+    """Windowed PyInstaller builds have no console streams; log to a file."""
+    if not getattr(sys, "frozen", False):
+        return
+    if sys.stdout is not None and sys.stderr is not None:
+        return
+    try:
+        log_path = APP_ROOT / "logs" / "notes-pan.log"
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        stream = open(log_path, "a", encoding="utf-8", buffering=1)
+    except Exception:
+        return
+    if sys.stdout is None:
+        sys.stdout = stream
+    if sys.stderr is None:
+        sys.stderr = stream
+
+
 def main(argv=None):
+    _setup_frozen_stdio()
     parser = argparse.ArgumentParser(prog="notespan-app")
     parser.add_argument("--port", type=int, default=8765)
-    parser.add_argument("--data-dir", default=str(BASE_DIR / "app-data"))
+    parser.add_argument("--data-dir", default=str(APP_ROOT / "app-data"))
     parser.add_argument("--no-browser", action="store_true")
     parser.add_argument("--no-worker", action="store_true")
     args = parser.parse_args(argv)
