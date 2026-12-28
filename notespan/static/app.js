@@ -37,6 +37,7 @@ let setupPollTimer = null;
 let setupOverlayActive = false;
 let setupManualLogin = false;
 let setupAuthUrlLoaded = false;
+let setupScopeKey = "";
 
 async function api(path, opts = {}) {
   const headers = Object.assign({ "Content-Type": "application/json" }, opts.headers || {});
@@ -537,6 +538,92 @@ function renderSetupStatus(data) {
   const waiting = !!(running && baiduActive);
   $("setup-waiting-hint").hidden = !waiting;
   $("setup-manual-callback").hidden = !waiting;
+  if (waiting) $("setup-manual-callback").open = true;
+
+  // folder/project scope picker (setup pauses while the user chooses)
+  const scope = setupData.awaiting_scope;
+  if (scope && Array.isArray(scope.options)) {
+    const key = scope.kind + ":" + scope.options.map((o) => o.id).join(",");
+    if (key !== setupScopeKey) {
+      setupScopeKey = key;
+      $("setup-scope-title").textContent = scope.kind === "folder"
+        ? "选择要同步到本机的文档夹（可多选）"
+        : "选择要同步到本机的项目（可多选）";
+      const box = $("setup-scope-options");
+      box.innerHTML = "";
+      scope.options.forEach((o) => {
+        const lbl = document.createElement("label");
+        const cb = document.createElement("input");
+        cb.type = "checkbox";
+        cb.value = o.id;
+        const sp = document.createElement("span");
+        sp.textContent = `${o.name}（${o.count || 0} 篇）`;
+        lbl.appendChild(cb);
+        lbl.appendChild(sp);
+        box.appendChild(lbl);
+      });
+    }
+    $("setup-scope-panel").hidden = false;
+    $("setup-scope-submit").disabled = false;
+    $("setup-scope-submit").textContent = "继续同步所选范围";
+    $("setup-err").textContent = "";
+  } else {
+    setupScopeKey = "";
+    $("setup-scope-panel").hidden = true;
+  }
+}
+
+function setupSelectedStrategy() {
+  const el = document.querySelector('input[name="setup-strategy"]:checked');
+  return el ? el.value : "full";
+}
+
+function onSetupStrategyChange() {
+  $("setup-time-fields").hidden = setupSelectedStrategy() !== "time";
+}
+
+function setupDefaultTimeRange() {
+  const fmt = (d) => {
+    const p = (n) => String(n).padStart(2, "0");
+    return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`;
+  };
+  const now = new Date();
+  if (!$("setup-time-since").value) {
+    $("setup-time-since").value = fmt(new Date(now.getTime() - 7 * 24 * 3600 * 1000));
+  }
+  if (!$("setup-time-until").value) {
+    $("setup-time-until").value = fmt(now);
+  }
+}
+
+async function submitSetupScope() {
+  const ids = Array.from(document.querySelectorAll("#setup-scope-options input:checked"))
+    .map((x) => x.value);
+  const errEl = $("setup-err");
+  if (!ids.length) {
+    errEl.textContent = "请至少选择一项";
+    return;
+  }
+  errEl.textContent = "";
+  const btn = $("setup-scope-submit");
+  btn.disabled = true;
+  btn.textContent = "正在继续…";
+  try {
+    const r = await api("/api/setup/scope", {
+      method: "POST",
+      body: JSON.stringify({ ids }),
+    });
+    renderSetupStatus(r);
+    stopSetupPoll();
+    setupPollTimer = setTimeout(async () => {
+      setupPollTimer = null;
+      await refreshSetupStatus();
+    }, 400);
+  } catch (e) {
+    errEl.textContent = e.message || "提交同步范围失败";
+    btn.disabled = false;
+    btn.textContent = "继续同步所选范围";
+  }
 }
 
 function stopSetupPoll() {
@@ -550,6 +637,8 @@ function openSetup() {
   setupOverlayActive = true;
   setupManualLogin = false;
   $("setup-overlay").hidden = false;
+  setupDefaultTimeRange();
+  onSetupStrategyChange();
   if (!setupAuthUrlLoaded) {
     api("/api/baidu/auth-url").then((r) => {
       if (r.url) $("setup-auth-link").href = r.url;
@@ -605,8 +694,27 @@ async function startSetup() {
     return;
   }
   const payload = { workspace_passphrase: passphrase };
+  const strategy = setupSelectedStrategy();
+  payload.sync_strategy = strategy;
+  if (strategy === "time") {
+    const sinceVal = $("setup-time-since").value;
+    const untilVal = $("setup-time-until").value;
+    if (!sinceVal && !untilVal) {
+      errEl.textContent = "按时间同步请选择开始时间或结束时间";
+      return;
+    }
+    if (sinceVal) payload.since_ms = new Date(sinceVal).getTime();
+    if (untilVal) payload.until_ms = new Date(untilVal).getTime();
+    if (payload.since_ms != null && payload.until_ms != null &&
+        payload.since_ms > payload.until_ms) {
+      errEl.textContent = "开始时间不能晚于结束时间";
+      return;
+    }
+  }
   const alistUrl = $("setup-alist-url").value.trim();
   if (alistUrl) payload.alist_url = alistUrl;
+  setupScopeKey = "";
+  $("setup-scope-panel").hidden = true;
   const btn = $("setup-start");
   btn.disabled = true;
   btn.textContent = "正在启动…";
@@ -4504,6 +4612,10 @@ window.addEventListener("DOMContentLoaded", () => {
   });
   $("setup-manual-login").addEventListener("click", setupUseManualLogin);
   $("setup-callback-submit").addEventListener("click", submitSetupBaiduCallback);
+  $("setup-scope-submit").addEventListener("click", submitSetupScope);
+  document.querySelectorAll('input[name="setup-strategy"]').forEach((el) => {
+    el.addEventListener("change", onSetupStrategyChange);
+  });
 
   $("baidu-submit").addEventListener("click", submitBaidu);
   $("baidu-auto-start").addEventListener("click", startBaiduAuth);

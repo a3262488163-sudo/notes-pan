@@ -1,4 +1,5 @@
 import tempfile
+import threading
 import time
 import unittest
 import zipfile
@@ -6,7 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from notespan import onboarding
+from notespan import onboarding, pm
 from notespan.app import AppState, create_app
 from notespan.minidav import MiniDavServer
 from notespan.secret import protect_text, unprotect_text
@@ -369,6 +370,137 @@ class TestSetupWizard(unittest.TestCase):
         self.assertFalse(data["running"])
         self.assertEqual(data["steps"][0]["status"], "done")
         self.assertEqual(data["steps"][1]["status"], "failed")
+
+    def _cloud_workspace(self, server, folders=False, pm_links=False):
+        a = Workspace.create(self.root / "src-ws", "devA", "secret123")
+        doc_a = a.create_doc("文档A")
+        a.add_block(doc_a, "A 的内容")
+        doc_b = a.create_doc("文档B")
+        a.add_block(doc_b, "B 的内容")
+        nb_a = nb_b = pid = None
+        if folders:
+            nb_a = a.create_notebook("夹A")["id"]
+            nb_b = a.create_notebook("夹B")["id"]
+            a.set_doc_notebooks(doc_a, [nb_a])
+            a.set_doc_notebooks(doc_b, [nb_b])
+        if pm_links:
+            pid = pm.create_project(a, {"name": "项目一"})["id"]
+            mid = pm.create_milestone(a, pid, {"title": "里程碑一"})["id"]
+            pm.set_milestone_docs(a, mid, [doc_a])
+        return a, doc_a, doc_b, nb_a, nb_b, pid
+
+    def _fresh_client(self, server, name):
+        st = self.make_state(name)
+        st.config["remote_url"] = server.url
+        st.config["username"] = "admin"
+        st.config["password_enc"] = protect_text("pw-123456")
+        return st
+
+    def test_workspace_folder_scope_pause_and_api_selection(self):
+        server = MiniDavServer(self.root / "davroot").start()
+        try:
+            a, doc_a, doc_b, nb_a, nb_b, _ = self._cloud_workspace(server, folders=True)
+            try:
+                eng = SyncEngine(a, WebDavBackend(server.url, "admin", "pw-123456"))
+                self.assertTrue(eng.push())
+                eng.snapshot()
+            finally:
+                a.close()
+
+            st = self._fresh_client(server, "scope-folder")
+            app = create_app(st)
+            c = app.test_client()
+            result = {}
+
+            def run():
+                try:
+                    result["msg"] = st._setup_workspace_sync(
+                        "secret123", {"strategy": "folder"})
+                except Exception as e:
+                    result["err"] = str(e)
+
+            t = threading.Thread(target=run)
+            t.start()
+            deadline = time.time() + 10
+            data = None
+            while time.time() < deadline:
+                data = st.setup_status()
+                if data.get("awaiting_scope"):
+                    break
+                time.sleep(0.05)
+            self.assertIsNotNone(data.get("awaiting_scope"))
+            opts = {o["id"]: o for o in data["awaiting_scope"]["options"]}
+            self.assertIn(nb_a, opts)
+            self.assertIn(nb_b, opts)
+
+            # Invalid selection rejected, valid selection resumes the suspended step.
+            r = c.post("/api/setup/scope", json={"ids": ["no-such-id"]})
+            self.assertEqual(r.status_code, 400)
+            r = c.post("/api/setup/scope", json={"ids": [nb_a]})
+            self.assertEqual(r.status_code, 200, r.get_json())
+            t.join(10)
+            self.assertIn("msg", result, result)
+            self.assertIn("1 篇文档", result["msg"])
+            self.assertIn("1 篇保留为仅云端", result["msg"])
+
+            local_titles = sorted(d["content"]["title"] for d in st.ws.list_docs())
+            self.assertEqual(local_titles, ["文档A"])
+            cloud = {d["id"]: d for d in st.ws.list_cloud_only_docs()}
+            self.assertIn(doc_b, cloud)
+            self.assertEqual(cloud[doc_b]["title"], "文档B")
+            self.assertEqual(st.ws.notebooks_of_doc(doc_b), [nb_b])
+        finally:
+            server.stop()
+
+    def test_workspace_project_scope_filters_docs(self):
+        server = MiniDavServer(self.root / "davroot").start()
+        try:
+            a, doc_a, doc_b, _, _, pid = self._cloud_workspace(server, pm_links=True)
+            try:
+                eng = SyncEngine(a, WebDavBackend(server.url, "admin", "pw-123456"))
+                self.assertTrue(eng.push())
+                eng.snapshot()
+            finally:
+                a.close()
+
+            st = self._fresh_client(server, "scope-project")
+            msg = st._setup_workspace_sync(
+                "secret123", {"strategy": "project", "scope_ids": [pid]})
+            self.assertIn("1 篇文档", msg)
+            local_titles = sorted(d["content"]["title"] for d in st.ws.list_docs())
+            self.assertEqual(local_titles, ["文档A"])
+            cloud_ids = {d["id"] for d in st.ws.list_cloud_only_docs()}
+            self.assertIn(doc_b, cloud_ids)
+        finally:
+            server.stop()
+
+    def test_workspace_time_scope_filters_by_catalog_updated_ms(self):
+        server = MiniDavServer(self.root / "davroot").start()
+        try:
+            a, doc_a, doc_b, _, _, _ = self._cloud_workspace(server)
+            try:
+                # Set known update times in the catalog before syncing metadata.
+                a.conn.execute("UPDATE doc_catalog SET updated_ms=1000 WHERE doc_id=?", (doc_a,))
+                a.conn.execute("UPDATE doc_catalog SET updated_ms=500000 WHERE doc_id=?", (doc_b,))
+                a._touch_catalog(a.conn)
+                a.conn.commit()
+                eng = SyncEngine(a, WebDavBackend(server.url, "admin", "pw-123456"))
+                self.assertTrue(eng.push())
+                eng.snapshot()
+            finally:
+                a.close()
+
+            st = self._fresh_client(server, "scope-time")
+            msg = st._setup_workspace_sync("secret123", {
+                "strategy": "time", "since_ms": 500, "until_ms": 10000,
+            })
+            self.assertIn("1 篇文档", msg)
+            local_titles = sorted(d["content"]["title"] for d in st.ws.list_docs())
+            self.assertEqual(local_titles, ["文档A"])
+            cloud_ids = {d["id"] for d in st.ws.list_cloud_only_docs()}
+            self.assertIn(doc_b, cloud_ids)
+        finally:
+            server.stop()
 
 
 if __name__ == "__main__":

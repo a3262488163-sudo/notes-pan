@@ -9,6 +9,7 @@ It wraps the sync engine with:
   - Baidu OAuth re-authorization if the refresh_token in AList expires.
 """
 import argparse
+import base64
 import hashlib
 import io
 import json
@@ -18,6 +19,7 @@ import re
 import secrets
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import threading
@@ -340,19 +342,86 @@ def extract_baidu_code(text: str) -> str:
 
 
 def _find_edge_exe():
-    for p in (r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
-              r"C:\Program Files\Microsoft\Edge\Application\msedge.exe"):
-        if Path(p).is_file():
+    local = os.environ.get("LOCALAPPDATA", "")
+    candidates = [
+        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+        r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+        os.path.join(local, r"Microsoft\Edge\Application\msedge.exe") if local else "",
+        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+        r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+        os.path.join(local, r"Google\Chrome\Application\chrome.exe") if local else "",
+    ]
+    for p in candidates:
+        if p and Path(p).is_file():
             return p
     return None
 
 
-class BaiduBrowserSession:
-    """Open Edge on Baidu's official OAuth page and capture the callback code.
+# ---- minimal WebSocket client for Chrome/Edge DevTools (captures OAuth redirect
+# before the alistgo callback page finishes loading/errors) ----
 
-    Uses Edge's DevTools HTTP endpoint (/json/list) with a dedicated profile dir
-    so the app never touches the user's normal browser. If Edge is unavailable,
-    falls back to the system browser (manual paste still available in the UI).
+def _ws_send_frame(sock, opcode: int, payload: bytes = b""):
+    mask = os.urandom(4)
+    header = bytearray([0x80 | (opcode & 0x0F)])
+    n = len(payload)
+    if n < 126:
+        header.append(0x80 | n)
+    elif n < 65536:
+        header.append(0x80 | 126)
+        header.extend(struct.pack(">H", n))
+    else:
+        header.append(0x80 | 127)
+        header.extend(struct.pack(">Q", n))
+    masked = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+    sock.sendall(bytes(header) + mask + masked)
+
+
+def _ws_recv_exact(sock, n: int):
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            return None
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def _ws_read_frame(sock):
+    head = _ws_recv_exact(sock, 2)
+    if not head:
+        return None, None
+    b1, b2 = head[0], head[1]
+    opcode = b1 & 0x0F
+    masked = bool(b2 & 0x80)
+    length = b2 & 0x7F
+    if length == 126:
+        extra = _ws_recv_exact(sock, 2)
+        if not extra:
+            return None, None
+        length = struct.unpack(">H", extra)[0]
+    elif length == 127:
+        extra = _ws_recv_exact(sock, 8)
+        if not extra:
+            return None, None
+        length = struct.unpack(">Q", extra)[0]
+    mask = _ws_recv_exact(sock, 4) if masked else None
+    payload = _ws_recv_exact(sock, length) if length else b""
+    if payload is None:
+        return None, None
+    if masked and mask:
+        payload = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+    return opcode, payload
+
+
+class BaiduBrowserSession:
+    """Open Edge/Chrome on Baidu's official OAuth page and capture the callback code.
+
+    Uses the browser's DevTools protocol with a dedicated profile dir so the app
+    never touches the user's normal browser.  A WebSocket listener watches
+    Network.requestWillBeSent events, so the authorization code is captured the
+    moment Baidu redirects to the callback URL — even if the AList callback page
+    (alistgo.com) itself hangs or shows an error.  If no Chromium browser is
+    available, falls back to the system browser (manual paste still available).
     """
 
     def __init__(self, auth_url: str, profile_dir, timeout: float = 300.0,
@@ -365,9 +434,14 @@ class BaiduBrowserSession:
         self.process = None
         self.target_id = None
         self.edge = _find_edge_exe()
+        self._captured_code = None
+        self._captured_url = ""
+        self._watcher_stop = threading.Event()
+        self._watcher_thread = None
+        self._ws_sock = None
 
     def start(self) -> bool:
-        """True if Edge with auto-capture was launched; False if fallback browser."""
+        """True if a Chromium browser with auto-capture was launched."""
         if not self.edge:
             webbrowser.open(self.auth_url)
             return False
@@ -379,11 +453,18 @@ class BaiduBrowserSession:
                 f"--remote-debugging-port={self.port}",
                 f"--user-data-dir={self.profile_dir}",
                 "--no-first-run", "--no-default-browser-check",
+                "--remote-allow-origins=*",
                 "--window-size=1100,840",
-            ] + self.extra_args + [self.auth_url]
+            ] + self.extra_args + ["about:blank"]
             kwargs = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                           stderr=subprocess.DEVNULL, close_fds=True)
             self.process = subprocess.Popen(args, **kwargs)
+            self._watcher_stop.clear()
+            self._watcher_thread = threading.Thread(
+                target=self._cdp_watch_loop, args=(self.port,),
+                name="baidu-cdp-watch", daemon=True,
+            )
+            self._watcher_thread.start()
             return True
         except Exception:
             webbrowser.open(self.auth_url)
@@ -407,7 +488,127 @@ class BaiduBrowserSession:
             return []
         return data if isinstance(data, list) else []
 
+    def _cdp_watch_loop(self, debug_port: int):
+        """Connect to the auth page target and watch navigation events for code."""
+        ws_url = None
+        target_id = None
+        # Wait for the auth page target (Edge may take a few seconds on first launch).
+        deadline = time.time() + 30
+        while time.time() < deadline and not self._watcher_stop.is_set():
+            try:
+                status, raw = _http_raw(
+                    "GET", f"http://127.0.0.1:{debug_port}/json/list", timeout=1.0
+                )
+                if status == 200:
+                    targets = json.loads(raw.decode("utf-8"))
+                    pages = [t for t in targets if t.get("type") == "page" and t.get("url")]
+                    pref = [t for t in pages
+                            if "openapi.baidu.com" in (t.get("url") or "")
+                            or "/oauth/" in (t.get("url") or "")
+                            or self.auth_url[:48] in (t.get("url") or "")]
+                    plain = [t for t in pages
+                             if not (t.get("url") or "").startswith("chrome")]
+                    cand = pref or plain
+                    if cand and cand[0].get("webSocketDebuggerUrl"):
+                        ws_url = cand[0]["webSocketDebuggerUrl"]
+                        target_id = cand[0].get("id")
+                        break
+            except Exception:
+                pass
+            time.sleep(0.1)
+        if not ws_url or self._watcher_stop.is_set():
+            return
+
+        def report_code(text: str) -> bool:
+            if "code=" not in text:
+                return False
+            m = re.search(r"code=([0-9a-zA-Z_-]{8,})", text)
+            if not m:
+                return False
+            if not any(k in text for k in ("url", "request", "alistgo", "oauth", "callback")):
+                return False
+            self._captured_code = m.group(1)
+            try:
+                self._captured_url = text[:800]
+            except Exception:
+                self._captured_url = ""
+            if target_id:
+                self.target_id = target_id
+            return True
+
+        while not self._watcher_stop.is_set() and not self._captured_code:
+            sock = None
+            try:
+                u = urlparse(ws_url)
+                sock = socket.create_connection((u.hostname, u.port), timeout=3)
+                key = base64.b64encode(os.urandom(16)).decode("ascii")
+                req = (
+                    f"GET {u.path} HTTP/1.1\r\n"
+                    f"Host: {u.hostname}:{u.port}\r\n"
+                    "Upgrade: websocket\r\n"
+                    "Connection: Upgrade\r\n"
+                    f"Sec-WebSocket-Key: {key}\r\n"
+                    "Sec-WebSocket-Version: 13\r\n\r\n"
+                )
+                sock.sendall(req.encode("ascii"))
+                sock.settimeout(3)
+                head = b""
+                while b"\r\n\r\n" not in head and len(head) < 65536:
+                    chunk = sock.recv(4096)
+                    if not chunk:
+                        raise OSError("websocket closed during handshake")
+                    head += chunk
+                status_line = head.split(b"\r\n", 1)[0]
+                if b" 101 " not in status_line:
+                    raise OSError(f"websocket upgrade failed: {status_line!r}")
+                self._ws_sock = sock
+                _ws_send_frame(sock, 1, json.dumps({"id": 1, "method": "Network.enable"}).encode())
+                _ws_send_frame(sock, 1, json.dumps({"id": 2, "method": "Page.enable"}).encode())
+                # Navigate only after Network.enable is active so the OAuth
+                # redirect (even an instant auto-redirect with saved Baidu
+                # cookies) is captured before the callback page starts loading.
+                _ws_send_frame(sock, 1, json.dumps({
+                    "id": 3, "method": "Page.navigate",
+                    "params": {"url": self.auth_url},
+                }).encode())
+                sock.settimeout(0.4)
+                while not self._watcher_stop.is_set() and not self._captured_code:
+                    try:
+                        opcode, payload = _ws_read_frame(sock)
+                    except socket.timeout:
+                        continue
+                    except Exception:
+                        break
+                    if opcode is None:
+                        break
+                    if opcode == 9:  # ping
+                        try:
+                            _ws_send_frame(sock, 10, payload or b"")
+                        except Exception:
+                            pass
+                    elif opcode == 1:
+                        text = payload.decode("utf-8", "replace")
+                        if report_code(text):
+                            break
+                    elif opcode == 8:
+                        break
+                if self._captured_code:
+                    break
+            except Exception:
+                pass
+            finally:
+                try:
+                    if sock is not None:
+                        sock.close()
+                except Exception:
+                    pass
+                self._ws_sock = None
+            if not self._watcher_stop.is_set() and not self._captured_code:
+                time.sleep(0.3)
+
     def poll_code(self):
+        if self._captured_code:
+            return self._captured_code
         for t in self._targets():
             url = t.get("url") or ""
             if "code=" in url:
@@ -421,6 +622,25 @@ class BaiduBrowserSession:
         return self.process is not None and self.process.poll() is not None
 
     def close(self):
+        self._watcher_stop.set()
+        sock = self._ws_sock
+        if sock is not None:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except Exception:
+                pass
+            try:
+                sock.close()
+            except Exception:
+                pass
+            self._ws_sock = None
+        if (self._watcher_thread is not None
+                and self._watcher_thread is not threading.current_thread()):
+            try:
+                self._watcher_thread.join(timeout=1.0)
+            except Exception:
+                pass
+        self._watcher_thread = None
         if self.target_id and self.port:
             try:
                 _http_raw("GET", f"http://127.0.0.1:{self.port}/json/close/{self.target_id}",
@@ -809,6 +1029,12 @@ class AppState:
         self._setup_finished_at = None
         self._setup_thread = None
         self.setup_in_progress = False
+        self._setup_strategy = {"strategy": "full"}
+        self._setup_scope_event = None
+        self._setup_scope_value = None
+        self._setup_awaiting_scope = False
+        self._setup_scope_kind = ""
+        self._setup_scope_choices = []
 
     # ---------------- status / config ----------------
 
@@ -1015,6 +1241,14 @@ class AppState:
                 "finished_at": self._setup_finished_at,
                 "setup_required": self.public_state().get("setup_required", False),
                 "logged_in": bool(self.logged_in),
+                "strategy": dict(self._setup_strategy),
+                "awaiting_scope": (
+                    {
+                        "kind": self._setup_scope_kind,
+                        "options": [dict(o) for o in self._setup_scope_choices],
+                    }
+                    if self._setup_awaiting_scope else None
+                ),
             }
 
     def start_setup(self, payload: dict) -> dict:
@@ -1022,6 +1256,28 @@ class AppState:
         passphrase = str(payload.get("workspace_passphrase") or "")
         if len(passphrase) < 6:
             return {"ok": False, "error": "工作区口令至少 6 位（多设备必须一致）"}
+        strategy = str(payload.get("sync_strategy") or "full").strip().lower()
+        if strategy not in ("full", "time", "folder", "project"):
+            return {"ok": False, "error": "不支持的同步策略"}
+        strategy_cfg = {"strategy": strategy}
+        if strategy == "time":
+            try:
+                since_ms = (int(payload["since_ms"])
+                            if payload.get("since_ms") not in (None, "") else None)
+                until_ms = (int(payload["until_ms"])
+                            if payload.get("until_ms") not in (None, "") else None)
+            except (TypeError, ValueError):
+                return {"ok": False, "error": "时间格式不正确"}
+            if since_ms is None and until_ms is None:
+                return {"ok": False, "error": "按时间同步需要选择开始时间或结束时间"}
+            if since_ms is not None and until_ms is not None and since_ms > until_ms:
+                return {"ok": False, "error": "开始时间不能晚于结束时间"}
+            strategy_cfg["since_ms"] = since_ms
+            strategy_cfg["until_ms"] = until_ms
+        if isinstance(payload.get("scope_ids"), list):
+            strategy_cfg["scope_ids"] = [
+                str(x).strip() for x in payload["scope_ids"] if str(x).strip()
+            ]
         with self._setup_lock:
             if self._setup_running:
                 return {"ok": True, "already_running": True, **self.setup_status()}
@@ -1033,16 +1289,41 @@ class AppState:
             self._setup_error = ""
             self._setup_started_at = time.time()
             self._setup_finished_at = None
+            self._setup_strategy = strategy_cfg
+            self._setup_scope_event = threading.Event()
+            self._setup_scope_value = None
+            self._setup_awaiting_scope = False
+            self._setup_scope_kind = ""
+            self._setup_scope_choices = []
             self.setup_in_progress = True
             self._setup_thread = threading.Thread(
                 target=self._setup_runner,
-                args=(passphrase, payload.get("alist_url") or None),
+                args=(passphrase, payload.get("alist_url") or None, strategy_cfg),
                 name="notespan-setup", daemon=True,
             )
             self._setup_thread.start()
         return {"ok": True, **self.setup_status()}
 
-    def _setup_runner(self, passphrase: str, alist_url=None):
+    def submit_setup_scope(self, payload: dict) -> dict:
+        ids = payload.get("ids")
+        if not isinstance(ids, list):
+            return {"ok": False, "error": "ids 需为数组"}
+        ids = [str(x).strip() for x in ids if str(x).strip()]
+        with self._setup_lock:
+            if not self._setup_awaiting_scope or self._setup_scope_event is None:
+                return {"ok": False, "error": "当前没有等待选择同步范围"}
+            allowed = {str(o["id"]) for o in self._setup_scope_choices}
+            invalid = [x for x in ids if x not in allowed]
+            if invalid:
+                return {"ok": False, "error": "包含无效选项：" + ",".join(invalid[:3])}
+            if not ids:
+                return {"ok": False, "error": "请至少选择一项"}
+            self._setup_scope_value = ids
+            self._setup_awaiting_scope = False
+            self._setup_scope_event.set()
+        return {"ok": True, **self.setup_status()}
+
+    def _setup_runner(self, passphrase: str, alist_url=None, strategy=None):
         current = "env"
         try:
             self._setup_step("env", "running", "正在检查运行环境…")
@@ -1093,7 +1374,8 @@ class AppState:
 
             current = "workspace"
             self._setup_step("workspace", "running", "正在登录并加入云端工作区…")
-            self._setup_step("workspace", "done", self._setup_workspace_sync(passphrase))
+            self._setup_step("workspace", "done",
+                             self._setup_workspace_sync(passphrase, strategy))
 
             with self._setup_lock:
                 self._setup_complete = True
@@ -1195,33 +1477,47 @@ class AppState:
         res = self._start_baidu_auth_common(require_login=False)
         if not res.get("ok"):
             raise onboarding.SetupError(res.get("error") or "启动百度授权失败")
+        auto = bool(res.get("auto", True))
+        manual_msg = (
+            "未找到可自动捕获的 Edge/Chrome：请在已打开的浏览器中完成百度授权，"
+            "然后把地址栏完整 URL（包含 code=，即使页面显示报错也可以）粘贴到下方"
+            "「手动提交百度授权回调」并提交"
+        )
         deadline = time.time() + 330
         while time.time() < deadline and not self.stop_evt.is_set():
             ra = self.get_reauth_status()
             state = ra.get("state")
             if state == "waiting":
-                self._setup_step(
-                    "baidu", message=ra.get("message") or "等待在百度授权窗口完成登录…"
-                )
+                if auto:
+                    self._setup_step(
+                        "baidu", message=ra.get("message") or "等待在百度授权窗口完成登录…"
+                    )
+                else:
+                    self._setup_step("baidu", message=manual_msg)
             elif state == "success":
                 break
             elif state == "error":
                 raise onboarding.SetupError(ra.get("message") or "百度授权失败")
-            time.sleep(0.4)
+            time.sleep(0.3)
         else:
             raise onboarding.SetupError(
                 "等待百度授权超时，请点击重试（若浏览器已关闭，重试会重新打开授权页）"
             )
         last = None
-        for _ in range(20):
-            last = probe_remote(remote_url, username, password, timeout=10)
+        for attempt in range(3):
+            if attempt:
+                self._setup_step("baidu", message=f"正在验证网盘目录（第 {attempt + 1}/3 次）…")
+            last = probe_remote(remote_url, username, password, timeout=8)
             if last["kind"] == "ok":
                 break
             if last["kind"] == "auth":
                 raise onboarding.SetupError(
                     "本地 AList 管理员登录失败：" + (last.get("message") or "")
                 )
-            time.sleep(0.5)
+            detail = last.get("detail") or last.get("message") or ""
+            if detail:
+                self._setup_step("baidu", message=f"授权成功，正在等待网盘目录就绪：{detail}")
+            time.sleep(1.0)
         if not last or last.get("kind") != "ok":
             detail = (last or {}).get("detail") or (last or {}).get("message") or ""
             raise onboarding.SetupError(f"百度授权成功，但无法访问网盘目录：{detail}")
@@ -1229,7 +1525,155 @@ class AppState:
         name = acct.get("baidu_name")
         return f"已关联百度网盘{f'（{name}）' if name else ''}，目录 /baidu/notes-pan 就绪"
 
-    def _setup_workspace_sync(self, passphrase: str) -> str:
+    def _setup_scope_options(self, kind: str) -> list:
+        ws = self.ws
+        rows = ws.conn.execute(
+            "SELECT doc_id FROM doc_catalog WHERE deleted=0 ORDER BY order_key, doc_id"
+        ).fetchall()
+        catalog_ids = [r["doc_id"] for r in rows]
+        if kind == "folder":
+            nbmap = ws.doc_notebook_map()
+            out = []
+            for nb in ws.list_notebooks():
+                nid = nb["id"]
+                if nid == DEFAULT_NOTEBOOK_ID:
+                    cnt = sum(1 for did in catalog_ids if not nbmap.get(did))
+                    name = "默认笔记本（未归入任何文档夹）"
+                else:
+                    cnt = sum(1 for did in catalog_ids if nid in nbmap.get(did, []))
+                    name = nb["name"] or nid
+                out.append({"id": nid, "name": name, "count": cnt})
+            return out
+        if kind == "project":
+            projects = ws.conn.execute(
+                "SELECT id, name FROM projects WHERE deleted=0 ORDER BY created_ms, id"
+            ).fetchall()
+            all_set = set(catalog_ids)
+            out = []
+            for p in projects:
+                ids = {r["doc_id"] for r in ws.conn.execute(
+                    "SELECT DISTINCT md.doc_id FROM milestone_docs md "
+                    "JOIN milestones m ON m.id=md.milestone_id "
+                    "WHERE md.deleted=0 AND m.deleted=0 AND m.project_id=?",
+                    (p["id"],),
+                )}
+                out.append({"id": p["id"], "name": p["name"] or p["id"],
+                            "count": len(ids & all_set)})
+            return out
+        return []
+
+    def _setup_pause_for_scope(self, kind: str, options: list) -> list:
+        with self._setup_lock:
+            if self._setup_scope_event is None:
+                self._setup_scope_event = threading.Event()
+            self._setup_scope_value = None
+            self._setup_scope_kind = kind
+            self._setup_scope_choices = [dict(o) for o in options]
+            self._setup_awaiting_scope = True
+        label = "文档夹" if kind == "folder" else "项目"
+        self._setup_step(
+            "workspace",
+            message=f"请选择要同步的{label}（未选中的文档将保留为仅云端，可随时点开恢复）…",
+        )
+        ok = self._setup_scope_event.wait(timeout=900)
+        with self._setup_lock:
+            self._setup_awaiting_scope = False
+            ids = list(self._setup_scope_value or [])
+            self._setup_scope_kind = ""
+            self._setup_scope_choices = []
+        if not ok:
+            raise onboarding.SetupError(f"等待选择{label}超时，请重试")
+        if not ids:
+            raise onboarding.SetupError(f"没有选择{label}，请重试")
+        return ids
+
+    def _setup_apply_scope(self, strategy_cfg: dict) -> tuple[int, int]:
+        """Seed evicted placeholders for docs outside the chosen scope.
+
+        The normal pull then skips those docs (existing evicted_skipped rule), so
+        only in-scope documents get local copies; the rest stay as cloud-only
+        entries and can be restored on demand.  Sync engine semantics are unchanged.
+        """
+        ws = self.ws
+        strategy = strategy_cfg.get("strategy", "full")
+        rows = ws.conn.execute(
+            "SELECT doc_id, title, order_key, created_ms, updated_ms, deleted FROM doc_catalog"
+        ).fetchall()
+        catalog = {r["doc_id"]: dict(r) for r in rows if not r["deleted"]}
+        all_ids = list(catalog.keys())
+        if not all_ids:
+            raise onboarding.SetupError(
+                "云端没有可用的文档目录元数据（doc_catalog），无法按所选策略筛选文档；"
+                "请改选「全量同步」后重试"
+            )
+        selected = set()
+        if strategy == "time":
+            since_ms = strategy_cfg.get("since_ms")
+            until_ms = strategy_cfg.get("until_ms")
+            for did, c in catalog.items():
+                t = int(c.get("updated_ms") or 0)
+                if since_ms is not None and t < int(since_ms):
+                    continue
+                if until_ms is not None and t > int(until_ms):
+                    continue
+                selected.add(did)
+        elif strategy in ("folder", "project"):
+            options = self._setup_scope_options(strategy)
+            if not options:
+                label = "文档夹" if strategy == "folder" else "项目"
+                raise onboarding.SetupError(f"云端没有可选的{label}，请改选「全量同步」后重试")
+            allowed = {o["id"] for o in options}
+            scope_ids = [x for x in (strategy_cfg.get("scope_ids") or []) if x in allowed]
+            if not scope_ids:
+                scope_ids = self._setup_pause_for_scope(strategy, options)
+            if strategy == "folder":
+                nbmap = ws.doc_notebook_map()
+                for did in all_ids:
+                    nbs = nbmap.get(did, [])
+                    if (DEFAULT_NOTEBOOK_ID in scope_ids and not nbs) or any(
+                            n in scope_ids for n in nbs):
+                        selected.add(did)
+            else:
+                qmarks = ",".join("?" for _ in scope_ids)
+                for r in ws.conn.execute(
+                    "SELECT DISTINCT md.doc_id FROM milestone_docs md "
+                    "JOIN milestones m ON m.id=md.milestone_id "
+                    "WHERE md.deleted=0 AND m.deleted=0 AND m.project_id IN (" + qmarks + ")",
+                    tuple(scope_ids),
+                ):
+                    selected.add(r["doc_id"])
+
+        unselected = [did for did in all_ids if did not in selected]
+        if unselected:
+            local_ids = {r["id"] for r in ws.conn.execute(
+                "SELECT id FROM blocks WHERE type='doc' AND deleted=0"
+            )}
+            for did in unselected:
+                if did in local_ids:
+                    try:
+                        ws.evict_doc(did)
+                    except Exception:
+                        pass
+            now = utcnow()
+            with ws.conn:
+                for did in unselected:
+                    if did in local_ids:
+                        continue
+                    c = catalog[did]
+                    ws.conn.execute(
+                        "INSERT INTO evicted_docs(doc_id,title,order_key,evicted_at,"
+                        "remote_deleted,bytes_freed,updated_ms,created_ms) "
+                        "VALUES(?,?,?,?,0,0,?,?) "
+                        "ON CONFLICT(doc_id) DO UPDATE SET title=excluded.title, "
+                        "order_key=excluded.order_key, remote_deleted=0, "
+                        "updated_ms=MAX(evicted_docs.updated_ms, excluded.updated_ms), "
+                        "created_ms=excluded.created_ms",
+                        (did, c.get("title") or "", c.get("order_key") or "", now,
+                         int(c.get("updated_ms") or 0), int(c.get("created_ms") or 0)),
+                    )
+        return len(selected), len(unselected)
+
+    def _setup_workspace_sync(self, passphrase: str, strategy=None) -> str:
         password = self._current_password()
         res = self.login({
             "remote_url": self.config.get("remote_url", ""),
@@ -1241,7 +1685,17 @@ class AppState:
             raise onboarding.SetupError(res.get("error") or "登录工作区失败")
         if not self.logged_in or self.engine is None or self.ws is None:
             raise onboarding.SetupError("登录工作区失败：未建立同步引擎")
-        self._setup_step("workspace", message="正在从云端拉取全部文档与元数据…")
+        strategy_cfg = dict(strategy or {"strategy": "full"})
+        strategy_name = strategy_cfg.get("strategy") or "full"
+        scope_note = ""
+        if strategy_name != "full":
+            self._setup_step("workspace", message="正在读取云端文档夹/项目/目录元数据…")
+            n_selected, n_unselected = self._setup_apply_scope(strategy_cfg)
+            scope_note = (f"已选 {n_selected} 篇文档同步到本机，"
+                          f"其余 {n_unselected} 篇保留为仅云端")
+            self._setup_step("workspace", message=scope_note + "；正在拉取…")
+        else:
+            self._setup_step("workspace", message="正在从云端拉取全部文档与元数据…")
         self._pull_once()
         st = self.public_state()
         if st.get("sync") != "ok":
@@ -1254,7 +1708,11 @@ class AppState:
         except Exception:
             n = 0
         if n:
+            if scope_note:
+                return f"工作区已就绪：{scope_note}（其余文档可在列表中点开恢复）"
             return f"工作区已就绪，已同步 {n} 篇文档及全部元数据"
+        if scope_note:
+            return f"工作区已就绪：{scope_note}"
         return "工作区已就绪（云端暂无文档，可新建笔记后推送）"
 
     # ---------------- login / re-login ----------------
@@ -1859,9 +2317,11 @@ class AppState:
         if not rt:
             err = token_data.get("error_description") or token_data.get("error") or "未返回 refresh_token"
             return {"ok": False, "error": f"换取百度授权失败：{err}"}
+        self._set_reauth("waiting", "已获取授权码，正在本地换取凭证并配置百度网盘存储…")
         ok, err = self._apply_baidu_tokens(rt, at)
         if not ok:
             return {"ok": False, "error": err}
+        self._set_reauth("waiting", "授权凭证已保存，正在读取百度账号并验证网盘目录…")
         acct = {}
         if at:
             try:
@@ -1877,7 +2337,7 @@ class AppState:
                 pass
         probe = probe_remote(self.config.get("remote_url", ""),
                              self.config.get("username", ""),
-                             self._current_password(), timeout=15)
+                             self._current_password(), timeout=8)
         if probe["kind"] == "ok":
             self._update_status(service="ok", auth="ok", netdisk="ok", sync="idle",
                                 message="百度网盘授权已更新，正在同步…", detail="")
@@ -1941,8 +2401,10 @@ class AppState:
 
         threading.Thread(target=run, name="baidu-account", daemon=True).start()
 
-    def _set_reauth(self, state: str, message: str = ""):
+    def _set_reauth(self, state: str, message: str = "", auto=None):
         info = {"state": state, "message": message}
+        if auto is not None:
+            info["auto"] = bool(auto)
         with self.status_lock:
             self._status["reauth"] = info
 
@@ -2043,8 +2505,9 @@ class AppState:
         if auto:
             msg = "已打开百度授权窗口，请在窗口中登录并同意授权（完成后会自动返回）…"
         else:
-            msg = "已打开百度授权页，请登录授权；完成后把回调地址粘贴到下方提交。"
-        self._set_reauth("waiting", msg)
+            msg = ("未找到 Edge/Chrome 自动捕获，已用默认浏览器打开授权页；"
+                   "请完成授权后把地址栏 URL（含 code=，即使页面报错也可以）粘贴到下方提交。")
+        self._set_reauth("waiting", msg, auto=auto)
 
         def worker():
             deadline = time.time() + 300
@@ -2053,6 +2516,8 @@ class AppState:
                     code = session.poll_code()
                     if code:
                         session.close()
+                        self._set_reauth("waiting",
+                                         "已捕获百度授权码，正在本地换取凭证并保存…")
                         try:
                             data = baidu_exchange_code_for_tokens(code)
                             res = self._complete_baidu_auth(data)
@@ -2064,13 +2529,13 @@ class AppState:
                     if session.exited():
                         self._set_reauth("error", "授权窗口已关闭，未获取到授权码；请重试或在下方手动粘贴回调地址")
                         return
-                time.sleep(0.5)
+                time.sleep(0.3)
             session.close()
             self._set_reauth("error", "等待授权超时，请重试")
 
         self._baidu_auth_thread = threading.Thread(target=worker, name="baidu-auth", daemon=True)
         self._baidu_auth_thread.start()
-        return {"ok": True, "state": self.public_state(), "message": msg}
+        return {"ok": True, "state": self.public_state(), "message": msg, "auto": bool(auto)}
 
     def get_reauth_status(self) -> dict:
         st = self._status_get("reauth") or {"state": "idle", "message": ""}
@@ -3228,6 +3693,13 @@ def create_app(state: AppState, static_dir=None) -> Flask:
             return err(f"启动初始化失败：{e}", 500)
         if not res.get("ok"):
             return err(res.get("error", "启动初始化失败"), 400)
+        return jsonify(res)
+
+    @app.post("/api/setup/scope")
+    def api_setup_scope():
+        res = state.submit_setup_scope(body())
+        if not res.get("ok"):
+            return err(res.get("error", "选择同步范围失败"), 400)
         return jsonify(res)
 
     @app.post("/api/login")

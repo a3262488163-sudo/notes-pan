@@ -137,9 +137,28 @@
     <p class="hint">本程序是独立客户端：会在本机启动网盘服务（AList），关联你的百度网盘账号后，直接从百度网盘同步云端工作区的全部数据，不依赖其他电脑。</p>
     <div id="setup-steps" class="setup-steps"></div>
     <div class="setup-form">
-      <label>工作区口令（端到端加密）
-        <input id="setup-passphrase" type="password" autocomplete="off" placeholder="至少 6 位；已有工作区请填原口令（多设备必须一致）" />
+      <label>工作区口令（端到端加密，不是百度/AList 密码）
+        <input id="setup-passphrase" type="password" autocomplete="off" placeholder="至少 6 位；已有云端工作区必须填原设备设置的同一口令" />
       </label>
+      <p class="hint setup-pass-hint">首次创建新工作区时自设并牢记；加入已有工作区必须填原口令（旧设备首次登录时填的那个）。云端只保存由该口令加密的工作区密钥，口令本身不上传、也无法找回。</p>
+      <div class="setup-strategy">
+        <div class="setup-strategy-title">初始同步策略</div>
+        <label class="radio"><input type="radio" name="setup-strategy" value="full" checked /> <span>全量同步（默认）：拉取云端全部文档与元数据</span></label>
+        <label class="radio"><input type="radio" name="setup-strategy" value="time" /> <span>按时间：只同步所选时间段内更新的文档，其余保留为仅云端</span></label>
+        <div id="setup-time-fields" class="setup-time-fields" hidden>
+          <label>开始时间<input type="datetime-local" id="setup-time-since" /></label>
+          <label>结束时间<input type="datetime-local" id="setup-time-until" /></label>
+        </div>
+        <label class="radio"><input type="radio" name="setup-strategy" value="folder" /> <span>依据文档夹：连接云端后选择要同步的文档夹，其余保留为仅云端</span></label>
+        <label class="radio"><input type="radio" name="setup-strategy" value="project" /> <span>依据项目：连接云端后选择要同步的项目关联文档，其余保留为仅云端</span></label>
+      </div>
+      <div id="setup-scope-panel" class="setup-scope-panel" hidden>
+        <div id="setup-scope-title" class="setup-step-title">请选择要同步的范围</div>
+        <div id="setup-scope-options" class="setup-scope-options"></div>
+        <div class="modal-actions">
+          <button id="setup-scope-submit" class="primary">继续同步所选范围</button>
+        </div>
+      </div>
       <details class="manual-details setup-advanced">
         <summary>高级选项</summary>
         <label>AList 下载地址（默认官方 GitHub Release，可留空）

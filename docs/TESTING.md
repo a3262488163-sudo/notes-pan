@@ -12,7 +12,7 @@ python -m unittest tests.test_webdav -v
 python -m unittest tests.test_app -v
 ```
 
-- 当前总计：**115 个测试全部通过**（2026-12-28 新增 setup 12 个：【首次使用初始化向导】环境检查/AList 下载解压/管理员密码初始化/Baidu OAuth 等待/加入云端工作区并拉取全部数据/失败重试与 HTTP 进度；另含此前 evict/restore 7 个 + progress 6 个 + batch-delete 9 个 + doc-sync-policy 4 个 + ner 4 个 + llm-elements 6 个 + notebook-sync 5 个 + tables 4 个 + pm 1 个 + userdb 1 个）。
+- 当前总计：**118 个测试全部通过**（2026-12-28 新增 setup 15 个：【首次使用初始化向导】环境检查/AList 下载解压/管理员密码初始化/Baidu OAuth 等待/加入云端工作区并拉取全部数据/初始同步策略（全量·按时间·依据文档夹·依据项目）/失败重试与 HTTP 进度；另含此前 evict/restore 7 个 + progress 6 个 + batch-delete 9 个 + doc-sync-policy 4 个 + ner 4 个 + llm-elements 6 个 + notebook-sync 5 个 + tables 4 个 + pm 1 个 + userdb 1 个）。
   - `tests/test_notespan.py`：18 个（同步内核 / 合并 / 冲突 / 冲突解决 / 快照 / 健壮性 / 按时间拉取 / 日志压缩）
   - `tests/test_webdav.py`：6 个（WebDAV 后端 / 端到端 HTTP 同步 / 鉴权）
   - `tests/test_app.py`：19 个（主程序 API / 状态机 / 离线 / 重登 / 手动推送拉取 / 设置 / 冲突处理 API / 百度账号维护）
