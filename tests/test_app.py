@@ -603,6 +603,70 @@ class TestBaiduAccountMaintenance(AppTestBase):
         self.assertIn("测试账号", ra["message"])
         self.assertEqual(st.public_state()["config"]["baidu_account"]["baidu_name"], "测试账号")
 
+    def test_start_auth_closes_session_when_window_exits(self):
+        st, app = self._ready_state()
+        created = []
+
+        class FakeSession:
+            def __init__(self, auth_url, profile_dir, timeout=300.0, extra_args=None):
+                self.closed = False
+                created.append(self)
+
+            def start(self):
+                return True
+
+            def poll_code(self):
+                return None
+
+            def exited(self):
+                return True
+
+            def close(self):
+                self.closed = True
+
+        with mock.patch("notespan.app.BaiduBrowserSession", FakeSession):
+            r = st.start_baidu_auth()
+            self.assertTrue(r["ok"], r)
+            if st._baidu_auth_thread:
+                st._baidu_auth_thread.join(timeout=5)
+        self.assertEqual(len(created), 1)
+        self.assertTrue(created[0].closed)  # no leaked listener / Edge window
+        self.assertIsNone(st._baidu_auth_session)
+        ra = st.get_reauth_status()
+        self.assertEqual(ra["state"], "error")
+        self.assertIn("授权窗口已关闭", ra["message"])
+
+    def test_start_auth_closes_stale_session_before_new_one(self):
+        st, app = self._ready_state()
+        created = []
+
+        class FakeSession:
+            def __init__(self, auth_url, profile_dir, timeout=300.0, extra_args=None):
+                self.closed = False
+                created.append(self)
+
+            def start(self):
+                return True
+
+            def poll_code(self):
+                return None
+
+            def exited(self):
+                return True
+
+            def close(self):
+                self.closed = True
+
+        stale = FakeSession("u", "p")
+        st._baidu_auth_session = stale
+        with mock.patch("notespan.app.BaiduBrowserSession", FakeSession):
+            r = st.start_baidu_auth()
+            self.assertTrue(r["ok"], r)
+            if st._baidu_auth_thread:
+                st._baidu_auth_thread.join(timeout=5)
+        self.assertTrue(stale.closed)
+        self.assertEqual(len(created), 2)
+
     def test_baidu_logout_clears_authorization_and_disables_storage(self):
         st, app = self._ready_state()
         st.config["baidu_account"] = {"baidu_name": "测试账号", "uk": 1234567890}

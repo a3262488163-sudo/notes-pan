@@ -512,3 +512,11 @@ button.danger:hover { background: #ffe4e4; }
 .setup-scope-options { display: flex; flex-direction: column; gap: 6px; margin: 8px 0; max-height: 220px; overflow: auto; }
 .setup-scope-options label { flex-direction: row; align-items: center; gap: 8px; margin: 0; color: var(--text); font-size: 13px; cursor: pointer; }
 .setup-scope-options input { width: auto; margin: 0; }
+
+/* setup workspace join/create panel */
+.setup-workspace-panel { border: 1px solid var(--accent); border-radius: 10px; padding: 10px 12px; margin-bottom: 12px; background: var(--accent-soft); }
+.setup-ws-probe { font-size: 12.5px; line-height: 1.55; margin-bottom: 8px; color: var(--text); }
+.setup-workspace-panel label { margin-bottom: 8px; }
+.setup-ws-switch { margin-top: 4px; text-align: right; }
+.linklike { background: none; border: none; padding: 0; color: var(--accent); cursor: pointer; font-size: 12.5px; text-decoration: underline; }
+.linklike:hover { opacity: 0.8; }

@@ -10,7 +10,8 @@ from types import SimpleNamespace
 from unittest import mock
 
 from notespan import onboarding, pm
-from notespan.app import AppState, create_app
+from notespan.app import AppState, create_app, valid_workspace_dir
+from notespan.crypto import wrap_key
 from notespan.minidav import MiniDavServer
 from notespan.secret import protect_text, unprotect_text
 from notespan.sync import SyncEngine
@@ -504,6 +505,193 @@ class TestSetupWizard(unittest.TestCase):
         finally:
             server.stop()
 
+    def test_valid_workspace_dir_rules(self):
+        self.assertTrue(valid_workspace_dir("notes-pan"))
+        self.assertTrue(valid_workspace_dir("笔记-2"))
+        for bad in ("", " ", ".", "..", ".hidden", "a/b", "a\\b", "a:b", "a*b",
+                    "a?b", 'a"b', "a<b", "a>b", "a|b", "x" * 65, None, 123):
+            self.assertFalse(valid_workspace_dir(bad), repr(bad))
+
+    def _run_setup_to_pause(self, st, app_root, probe, key_blob, entries):
+        patches = [
+            mock.patch("notespan.app.APP_ROOT", app_root),
+            mock.patch("notespan.app.onboarding.check_environment", return_value=[
+                {"key": "os", "name": "系统", "ok": True, "detail": "Windows"},
+            ]),
+            mock.patch("notespan.app.onboarding.ensure_alist_binary",
+                       return_value=(app_root / "tools" / "alist" / "alist.exe", "AList 已内置")),
+            mock.patch.object(st, "_setup_init_alist", return_value="AList 已启动"),
+            mock.patch.object(st, "_setup_baidu_binding", return_value="百度已关联"),
+            mock.patch.object(st, "_probe_workspace_dir", return_value=dict(probe)),
+            mock.patch.object(st, "_workspace_key_blob", side_effect=key_blob),
+            mock.patch.object(st, "_workspace_dir_entries", side_effect=entries),
+        ]
+        self._pause_patches = patches
+        for p in patches:
+            p.start()
+        self.addCleanup(lambda: [p.stop() for p in patches])
+        res = st.start_setup({"sync_strategy": "full"})
+        self.assertTrue(res["ok"], res)
+        deadline = time.time() + 5
+        status = None
+        while time.time() < deadline:
+            status = st.setup_status()
+            if status.get("awaiting_workspace") or not status.get("running"):
+                break
+            time.sleep(0.02)
+        self.assertTrue(status.get("awaiting_workspace"),
+                        f"runner did not pause for workspace choice: {status}")
+        return status
+
+    def _fake_app_root(self):
+        app_root = self.root / "app"
+        (app_root / "tools" / "alist").mkdir(parents=True, exist_ok=True)
+        (app_root / "tools" / "alist" / "alist.exe").write_bytes(b"MZ-fake")
+        return app_root
+
+    def test_setup_pauses_and_creates_new_workspace(self):
+        app_root = self._fake_app_root()
+        st = self.make_state("pause-create")
+        calls = {}
+
+        def fake_sync(passphrase, strategy=None, mode=None, workspace_dir=None):
+            calls.update(passphrase=passphrase, mode=mode,
+                         workspace_dir=workspace_dir, strategy=strategy)
+            return "已同步 0 篇文档"
+
+        with mock.patch.object(st, "_setup_workspace_sync", side_effect=fake_sync):
+            status = self._run_setup_to_pause(
+                st, app_root,
+                {"dir": "notes-pan", "exists": False, "ws_id": "", "suggested_dir": "notes-pan"},
+                lambda d: None, lambda d: [],
+            )
+            self.assertFalse(status["awaiting_workspace"]["exists"])
+            self.assertEqual(status["steps"][3]["status"], "done")
+            self.assertEqual(status["steps"][4]["status"], "running")
+            # weak passphrase / invalid dir rejected without leaving the paused state
+            r = st.submit_setup_workspace({"workspace_mode": "create",
+                                           "workspace_passphrase": "123",
+                                           "workspace_dir": "notes-pan"})
+            self.assertFalse(r["ok"])
+            self.assertIn("至少 6 位", r["error"])
+            r = st.submit_setup_workspace({"workspace_mode": "create",
+                                           "workspace_passphrase": "newpass1",
+                                           "workspace_dir": "../evil"})
+            self.assertFalse(r["ok"])
+            self.assertTrue(st.setup_status().get("awaiting_workspace"))
+            r = st.submit_setup_workspace({"workspace_mode": "create",
+                                           "workspace_passphrase": "newpass1",
+                                           "workspace_dir": "notes-pan"})
+            self.assertTrue(r["ok"], r)
+            st._setup_thread.join(10)
+        status = st.setup_status()
+        self.assertTrue(status["complete"], status)
+        self.assertEqual(calls, {"passphrase": "newpass1", "mode": "create",
+                                 "workspace_dir": "notes-pan", "strategy": {"strategy": "full"}})
+
+    def test_setup_existing_workspace_join_or_separate_dir(self):
+        app_root = self._fake_app_root()
+        key_blob = wrap_key(b"k" * 32, "ws-existing", "oldpass1")
+
+        # --- join with wrong / right passphrase ---
+        st = self.make_state("pause-join")
+        calls = {}
+
+        def fake_sync(passphrase, strategy=None, mode=None, workspace_dir=None):
+            calls.update(passphrase=passphrase, mode=mode, workspace_dir=workspace_dir)
+            return "已同步 1 篇文档"
+
+        with mock.patch.object(st, "_setup_workspace_sync", side_effect=fake_sync):
+            status = self._run_setup_to_pause(
+                st, app_root,
+                {"dir": "notes-pan", "exists": True, "ws_id": "ws-existing",
+                 "suggested_dir": "notes-pan-2"},
+                lambda d: key_blob if d == "notes-pan" else None,
+                lambda d: [],
+            )
+            aw = status["awaiting_workspace"]
+            self.assertTrue(aw["exists"])
+            self.assertEqual(aw["ws_id"], "ws-existing")
+            r = st.submit_setup_workspace({"workspace_mode": "join",
+                                           "workspace_passphrase": "wrongpass",
+                                           "workspace_dir": "notes-pan"})
+            self.assertFalse(r["ok"])
+            self.assertIn("口令不正确", r["error"])
+            self.assertTrue(st.setup_status().get("awaiting_workspace"))
+            r = st.submit_setup_workspace({"workspace_mode": "join",
+                                           "workspace_passphrase": "oldpass1",
+                                           "workspace_dir": "notes-pan"})
+            self.assertTrue(r["ok"], r)
+            st._setup_thread.join(10)
+        self.assertTrue(st.setup_status()["complete"])
+        self.assertEqual(calls, {"passphrase": "oldpass1", "mode": "join",
+                                 "workspace_dir": "notes-pan"})
+
+        # --- create must never overwrite an existing workspace dir ---
+        st2 = self.make_state("pause-create-existing")
+        calls2 = {}
+
+        def fake_sync2(passphrase, strategy=None, mode=None, workspace_dir=None):
+            calls2.update(passphrase=passphrase, mode=mode, workspace_dir=workspace_dir)
+            return "已同步 0 篇文档"
+
+        with mock.patch.object(st2, "_setup_workspace_sync", side_effect=fake_sync2):
+            self._run_setup_to_pause(
+                st2, app_root,
+                {"dir": "notes-pan", "exists": True, "ws_id": "ws-existing",
+                 "suggested_dir": "notes-pan-2"},
+                lambda d: key_blob if d == "notes-pan" else None,
+                lambda d: [],
+            )
+            r = st2.submit_setup_workspace({"workspace_mode": "create",
+                                            "workspace_passphrase": "newpass1",
+                                            "workspace_dir": "notes-pan"})
+            self.assertFalse(r["ok"])
+            self.assertIn("已存在工作区", r["error"])
+            r = st2.submit_setup_workspace({"workspace_mode": "create",
+                                            "workspace_passphrase": "newpass1",
+                                            "workspace_dir": "notes-pan-2"})
+            self.assertTrue(r["ok"], r)
+            st2._setup_thread.join(10)
+        self.assertTrue(st2.setup_status()["complete"])
+        self.assertEqual(calls2, {"passphrase": "newpass1", "mode": "create",
+                                  "workspace_dir": "notes-pan-2"})
+
+    def test_login_workspace_mode_guards(self):
+        server = MiniDavServer(self.root / "davroot-mode").start()
+        try:
+            # Empty remote dir: join is refused, create succeeds.
+            st = self.make_state("mode-empty")
+            st.config["remote_url"] = server.url
+            st.config["username"] = "admin"
+            st.config["password_enc"] = protect_text("pw-123456")
+            base = {"remote_url": server.url, "username": "admin", "password": "pw-123456"}
+            r = st.login({**base, "workspace_passphrase": "secret123", "workspace_mode": "join"})
+            self.assertFalse(r["ok"])
+            self.assertIn("没有发现已有工作区", r["error"])
+            r = st.login({**base, "workspace_passphrase": "secret123", "workspace_mode": "create"})
+            self.assertTrue(r["ok"], r)
+
+            # Existing remote workspace: create is refused, join succeeds.
+            a = Workspace.create(self.root / "src-mode", "devA", "secret123")
+            try:
+                a.create_doc("云端笔记")
+                eng = SyncEngine(a, WebDavBackend(server.url, "admin", "pw-123456"))
+                self.assertTrue(eng.push())
+            finally:
+                a.close()
+            st2 = self.make_state("mode-existing")
+            st2.config["remote_url"] = server.url
+            st2.config["username"] = "admin"
+            st2.config["password_enc"] = protect_text("pw-123456")
+            r = st2.login({**base, "workspace_passphrase": "newpass1", "workspace_mode": "create"})
+            self.assertFalse(r["ok"])
+            self.assertIn("已存在工作区", r["error"])
+            r = st2.login({**base, "workspace_passphrase": "secret123", "workspace_mode": "join"})
+            self.assertTrue(r["ok"], r)
+        finally:
+            server.stop()
+
     def test_local_https_callback_intercept_extracts_code(self):
         from notespan.app import BaiduBrowserSession
         tmp = self.root / "cb"
@@ -521,6 +709,39 @@ class TestSetupWizard(unittest.TestCase):
             self.assertEqual(s.poll_code(), "HTTPSUNIT12345")
         finally:
             s.close()
+
+    def test_exited_ignores_dead_launcher_while_window_is_open(self):
+        # Edge relaunches itself on Windows: the spawned launcher exits at once
+        # while the auth window (DevTools page target) is still open.
+        from notespan.app import BaiduBrowserSession
+        s = BaiduBrowserSession("https://example.invalid/auth", self.root / "p", timeout=5)
+        s.port = 12345
+        s.process = SimpleNamespace(poll=lambda: 0)  # launcher already exited
+        with mock.patch.object(s, "_targets", return_value=[
+            {"type": "page", "url": "https://openapi.baidu.com/oauth/2.0/authorize"}
+        ]):
+            self.assertFalse(s.exited())
+            self.assertFalse(s.exited())
+
+    def test_exited_reports_closed_only_after_grace_period(self):
+        from notespan.app import BaiduBrowserSession
+        s = BaiduBrowserSession("https://example.invalid/auth", self.root / "p", timeout=5)
+        s.port = 12345
+        s.process = SimpleNamespace(poll=lambda: 0)
+        with mock.patch.object(s, "_targets", return_value=[]):
+            self.assertFalse(s.exited())  # first observation starts the grace timer
+            s._gone_since -= 10.0
+            self.assertTrue(s.exited())
+
+    def test_exited_false_while_launcher_still_running(self):
+        from notespan.app import BaiduBrowserSession
+        s = BaiduBrowserSession("https://example.invalid/auth", self.root / "p", timeout=5)
+        s.port = 12345
+        s.process = SimpleNamespace(poll=lambda: None)
+        with mock.patch.object(s, "_targets", return_value=[]):
+            self.assertFalse(s.exited())
+            s._gone_since = time.time() - 10.0
+            self.assertFalse(s.exited())
 
 
 if __name__ == "__main__":

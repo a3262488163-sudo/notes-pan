@@ -30,7 +30,7 @@ import urllib.error
 import urllib.request
 import webbrowser
 from pathlib import Path
-from urllib.parse import unquote, urlencode, urlparse
+from urllib.parse import quote, unquote, urlencode, urlparse
 
 from cryptography.exceptions import InvalidTag
 from flask import Flask, jsonify, request, send_file, send_from_directory
@@ -43,7 +43,7 @@ from .backend import (
     QuotaExceededError,
 )
 from .search import SearchError, search_workspace
-from .crypto import decrypt_blob, encrypt_blob
+from .crypto import decrypt_blob, encrypt_blob, unwrap_key
 from . import ai_elements, llm, onboarding, pm, userdb
 from .hlc import hlc_key
 from .elements import organize_workspace
@@ -78,6 +78,26 @@ BAIDU_AUTH_URL = (
 )
 
 ASSET_LEVELS = ("auto", "on_demand", "manual", "off")
+
+# Workspace directory name inside the netdisk (one directory = one workspace).
+WORKSPACE_DIR_RE = re.compile(r"^[^\\/:*?\"<>|\x00-\x1f]{1,64}$")
+DEFAULT_WORKSPACE_DIR = "notes-pan"
+
+
+def valid_workspace_dir(name) -> bool:
+    raw = "" if name is None else str(name)
+    if not raw or raw != raw.strip() or raw != name:
+        return False
+    name = raw
+    if name in (".", "..") or name.startswith("."):
+        return False
+    return bool(WORKSPACE_DIR_RE.match(name))
+
+
+def _next_workspace_dir(name: str) -> str:
+    """Suggest an unused sibling directory name: notes-pan -> notes-pan-2 ..."""
+    base = name or DEFAULT_WORKSPACE_DIR
+    return base + "-2"
 
 _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
@@ -487,10 +507,22 @@ class _LocalCallbackHandler(http.server.BaseHTTPRequestHandler):
 
 
 class _LocalCallbackServer(http.server.ThreadingHTTPServer):
-    allow_reuse_address = True
+    # Windows: no SO_REUSEADDR (it would allow two binds); see server_bind.
+    allow_reuse_address = (sys.platform != "win32")
     daemon_threads = True
     ssl_context = None
     session = None
+
+    def server_bind(self):
+        # On Windows SO_REUSEADDR lets a second process bind the same port and
+        # silently steal/ignore requests; use SO_EXCLUSIVEADDRUSE so that a busy
+        # 127.0.0.1:443 fails loudly and we fall back to DevTools capture.
+        if sys.platform == "win32" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            try:
+                self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            except OSError:
+                pass
+        super().server_bind()
 
     def get_request(self):
         sock, addr = super().get_request()
@@ -532,6 +564,7 @@ class BaiduBrowserSession:
         self._callback_thread = None
         self._callback_spki = None
         self._callback_cert_files = []
+        self._gone_since = None
 
     def _set_captured(self, code: str, detail: str = ""):
         with self._captured_lock:
@@ -776,11 +809,97 @@ class BaiduBrowserSession:
                     return code
         return None
 
+    def _page_targets(self):
+        return [t for t in self._targets() if t.get("type") == "page"]
+
     def exited(self) -> bool:
-        return self.process is not None and self.process.poll() is not None
+        """True once the auth browser window is really gone.
+
+        Edge on Windows may re-launch itself (compat-layer relaunch) and the
+        launcher process we spawned exits immediately while the real browser
+        window is still open, so ``process.poll()`` alone is NOT a sign that
+        the user closed the window. Keep treating the window as alive while
+        the DevTools endpoint still lists a page target, and require the
+        window to stay gone for a short grace period before reporting exit.
+        """
+        if self._page_targets():
+            self._gone_since = None
+            return False
+        if self.process is not None and self.process.poll() is None:
+            self._gone_since = None
+            return False
+        now = time.time()
+        if self._gone_since is None:
+            self._gone_since = now
+            return False
+        return (now - self._gone_since) >= 2.5
+
+    def _close_real_browser(self):
+        """Close the actual browser process (which may not be self.process
+        because Edge relaunches itself). Tries CDP Browser.close first, then
+        a targeted kill of msedge/chrome processes using our profile dir."""
+        if not self._page_targets():
+            return
+        ws_url = None
+        if self.port:
+            try:
+                status, raw = _http_raw(
+                    "GET", f"http://127.0.0.1:{self.port}/json/version", timeout=1.0
+                )
+                if status == 200:
+                    ws_url = json.loads(raw.decode("utf-8")).get("webSocketDebuggerUrl")
+            except Exception:
+                ws_url = None
+        if ws_url:
+            sock = None
+            try:
+                u = urlparse(ws_url)
+                sock = socket.create_connection((u.hostname, u.port), timeout=2)
+                key = base64.b64encode(os.urandom(16)).decode("ascii")
+                sock.sendall((
+                    f"GET {u.path} HTTP/1.1\r\nHost: {u.hostname}:{u.port}\r\n"
+                    "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+                    f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+                ).encode("ascii"))
+                head = b""
+                while b"\r\n\r\n" not in head and len(head) < 65536:
+                    chunk = sock.recv(4096)
+                    if not chunk:
+                        break
+                    head += chunk
+                if b" 101 " in head.split(b"\r\n", 1)[0]:
+                    _ws_send_frame(sock, 1, json.dumps(
+                        {"id": 99, "method": "Browser.close"}).encode())
+            except Exception:
+                pass
+            finally:
+                try:
+                    if sock is not None:
+                        sock.close()
+                except Exception:
+                    pass
+        deadline = time.time() + 2.5
+        while time.time() < deadline:
+            if not self._page_targets():
+                return
+            time.sleep(0.15)
+        # Last resort: kill browser processes that use our dedicated profile.
+        try:
+            prof = str(self.profile_dir).replace("'", "''")
+            subprocess.run(
+                ["powershell", "-NoProfile", "-Command",
+                 "Get-CimInstance Win32_Process | Where-Object { $_.Name -match "
+                 "'^(msedge|chrome)\\.exe$' -and $_.CommandLine -like '*" + prof +
+                 "*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                timeout=8, check=False,
+            )
+        except Exception:
+            pass
 
     def close(self):
         self._watcher_stop.set()
+        self._close_real_browser()
         self._stop_local_callback()
         sock = self._ws_sock
         if sock is not None:
@@ -842,6 +961,7 @@ def _blank_status() -> dict:
 def default_config() -> dict:
     return {
         "remote_url": "http://127.0.0.1:5244/dav/baidu/notes-pan",
+        "workspace_dir": DEFAULT_WORKSPACE_DIR,  # 百度网盘内的工作区目录名（一个目录一个工作区）
         "username": "admin",
         "password_enc": "",
         "passphrase_enc": "",
@@ -1194,6 +1314,10 @@ class AppState:
         self._setup_awaiting_scope = False
         self._setup_scope_kind = ""
         self._setup_scope_choices = []
+        self._setup_awaiting_workspace = False
+        self._setup_ws_event = None
+        self._setup_ws_choice = None
+        self._setup_ws_probe = None
 
     # ---------------- status / config ----------------
 
@@ -1408,12 +1532,20 @@ class AppState:
                     }
                     if self._setup_awaiting_scope else None
                 ),
+                "awaiting_workspace": (
+                    dict(self._setup_ws_probe) if self._setup_awaiting_workspace else None
+                ),
             }
 
     def start_setup(self, payload: dict) -> dict:
-        """Start (or retry) the first-run setup flow in a background thread."""
+        """Start (or retry) the first-run setup flow in a background thread.
+
+        When ``workspace_passphrase`` is omitted the runner pauses after the
+        Baidu binding step and reports ``awaiting_workspace`` so the UI can ask
+        the user to join an existing workspace or create a new one.
+        """
         passphrase = str(payload.get("workspace_passphrase") or "")
-        if len(passphrase) < 6:
+        if passphrase and len(passphrase) < 6:
             return {"ok": False, "error": "工作区口令至少 6 位（多设备必须一致）"}
         strategy = str(payload.get("sync_strategy") or "full").strip().lower()
         if strategy not in ("full", "time", "folder", "project"):
@@ -1454,10 +1586,14 @@ class AppState:
             self._setup_awaiting_scope = False
             self._setup_scope_kind = ""
             self._setup_scope_choices = []
+            self._setup_awaiting_workspace = False
+            self._setup_ws_event = None
+            self._setup_ws_choice = None
+            self._setup_ws_probe = None
             self.setup_in_progress = True
             self._setup_thread = threading.Thread(
                 target=self._setup_runner,
-                args=(passphrase, payload.get("alist_url") or None, strategy_cfg),
+                args=(passphrase or None, payload.get("alist_url") or None, strategy_cfg),
                 name="notespan-setup", daemon=True,
             )
             self._setup_thread.start()
@@ -1480,6 +1616,144 @@ class AppState:
             self._setup_scope_value = ids
             self._setup_awaiting_scope = False
             self._setup_scope_event.set()
+        return {"ok": True, **self.setup_status()}
+
+    def _workspace_remote_url(self, dirname: str) -> str:
+        cur = (self.config.get("remote_url") or "").strip()
+        origin = origin_of(cur) if cur.startswith(("http://", "https://")) else "http://127.0.0.1:5244"
+        return origin + "/dav/baidu/" + quote(dirname, safe="")
+
+    def _workspace_backend(self, dirname: str) -> WebDavBackend:
+        return WebDavBackend(
+            self._workspace_remote_url(dirname),
+            self.config.get("username") or "",
+            self._current_password(),
+            timeout=12,
+        )
+
+    def _workspace_key_blob(self, dirname: str):
+        """Return meta/key.enc bytes for the given netdisk directory, or None."""
+        try:
+            return self._workspace_backend(dirname).get("meta/key.enc")
+        except FileNotFoundError:
+            return None
+
+    def _probe_workspace_dir(self, dirname: str = None) -> dict:
+        """Inspect a netdisk directory: does it already contain a workspace?"""
+        dirname = (dirname or self.config.get("workspace_dir") or DEFAULT_WORKSPACE_DIR).strip()
+        result = {
+            "dir": dirname,
+            "remote_url": self._workspace_remote_url(dirname),
+            "exists": False,
+            "ws_id": "",
+            "suggested_dir": dirname,
+        }
+        try:
+            raw = self._workspace_key_blob(dirname)
+            if raw is not None:
+                obj = json.loads(raw.decode("utf-8"))
+                if isinstance(obj, dict) and obj.get("ct") and obj.get("ws_id"):
+                    result["exists"] = True
+                    result["ws_id"] = str(obj.get("ws_id") or "")
+                    result["suggested_dir"] = _next_workspace_dir(dirname)
+            else:
+                # target dir is still free; suggest the default name itself
+                result["suggested_dir"] = dirname
+        except AuthExpiredError:
+            result["error"] = "本地 AList 管理员登录失败"
+        except Exception as e:
+            # Directory may not exist yet or network hiccup: not an existing ws.
+            result["error"] = str(e)
+        return result
+
+    def _workspace_dir_entries(self, dirname: str):
+        """List entries in a netdisk directory; None if it does not exist yet."""
+        try:
+            entries = self._workspace_backend(dirname).list("")
+        except FileNotFoundError:
+            return None
+        return entries
+
+    def _pause_for_workspace_choice(self, probe: dict) -> dict:
+        """Pause the setup runner until the user picks join/create + passphrase."""
+        with self._setup_lock:
+            self._setup_ws_event = threading.Event()
+            self._setup_ws_choice = None
+            self._setup_ws_probe = dict(probe)
+            self._setup_awaiting_workspace = True
+        if probe.get("exists"):
+            self._setup_step(
+                "workspace",
+                message=(f"检测到云端已有工作区（/{probe.get('dir')}，ws_id {probe.get('ws_id')}）。"
+                         "请在下方输入该工作区的原口令加入，或用另一个目录创建独立工作区…"),
+            )
+        else:
+            self._setup_step(
+                "workspace",
+                message=(f"未检测到云端工作区（目录 /{probe.get('dir')} 可用）。"
+                         "请在下方设置口令以创建新工作区…"),
+            )
+        ok = self._setup_ws_event.wait(timeout=900)
+        with self._setup_lock:
+            choice = self._setup_ws_choice
+            self._setup_awaiting_workspace = False
+            self._setup_ws_probe = None
+            self._setup_ws_event = None
+            self._setup_ws_choice = None
+        if not ok or not choice:
+            raise onboarding.SetupError("等待选择工作区超时，请重试")
+        return choice
+
+    def submit_setup_workspace(self, payload: dict) -> dict:
+        """Resume the paused setup wizard with join/create choice + passphrase."""
+        mode = str(payload.get("workspace_mode") or "").strip().lower()
+        passphrase = str(payload.get("workspace_passphrase") or "")
+        dirname = str(payload.get("workspace_dir") or "").strip()
+        if mode not in ("join", "create"):
+            return {"ok": False, "error": "请选择加入已有工作区或创建新工作区"}
+        if len(passphrase) < 6:
+            return {"ok": False, "error": "工作区口令至少 6 位"}
+        with self._setup_lock:
+            if not self._setup_awaiting_workspace or self._setup_ws_event is None:
+                return {"ok": False, "error": "当前没有等待选择工作区"}
+            probe = dict(self._setup_ws_probe or {})
+        if not dirname:
+            dirname = probe.get("dir") if mode == "join" else (probe.get("suggested_dir") or DEFAULT_WORKSPACE_DIR)
+        if not valid_workspace_dir(dirname):
+            return {"ok": False, "error": "工作区目录名不合法（不能包含 / \\ : * ? \" < > |，最长 64 字，且不能以点开头）"}
+        try:
+            if mode == "join":
+                raw = self._workspace_key_blob(dirname)
+                if raw is None:
+                    return {"ok": False, "error": f"网盘目录 /{dirname} 中没有发现已有工作区，请改为创建新工作区或检查目录名"}
+                try:
+                    ws_id, _key = unwrap_key(raw, passphrase)
+                except Exception:
+                    return {"ok": False, "error": "工作区口令不正确，请向工作区创建者确认原口令"}
+                probe = {"dir": dirname, "exists": True, "ws_id": ws_id}
+            else:
+                raw = self._workspace_key_blob(dirname)
+                if raw is not None:
+                    return {"ok": False, "error": f"目录 /{dirname} 已存在工作区，不能覆盖创建；请改为加入该工作区，或换一个目录名"}
+                entries = self._workspace_dir_entries(dirname)
+                if entries:
+                    return {"ok": False, "error": f"目录 /{dirname} 不为空，请换一个空目录名"}
+                probe = {"dir": dirname, "exists": False, "ws_id": ""}
+        except AuthExpiredError:
+            return {"ok": False, "error": "本地 AList 管理员登录失败，请检查网盘服务"}
+        except Exception as e:
+            return {"ok": False, "error": f"检查网盘目录失败：{e}"}
+        with self._setup_lock:
+            if not self._setup_awaiting_workspace or self._setup_ws_event is None:
+                return {"ok": False, "error": "当前没有等待选择工作区"}
+            self._setup_ws_choice = {
+                "mode": mode,
+                "passphrase": passphrase,
+                "workspace_dir": dirname,
+                "probe": probe,
+            }
+            self._setup_awaiting_workspace = False
+            self._setup_ws_event.set()
         return {"ok": True, **self.setup_status()}
 
     def _setup_runner(self, passphrase: str, alist_url=None, strategy=None):
@@ -1532,9 +1806,26 @@ class AppState:
             self._setup_step("baidu", "done", self._setup_baidu_binding())
 
             current = "workspace"
-            self._setup_step("workspace", "running", "正在登录并加入云端工作区…")
-            self._setup_step("workspace", "done",
-                             self._setup_workspace_sync(passphrase, strategy))
+            if passphrase:
+                self._setup_step("workspace", "running", "正在登录并加入云端工作区…")
+                self._setup_step("workspace", "done",
+                                 self._setup_workspace_sync(passphrase, strategy))
+            else:
+                self._setup_step("workspace", "running", "正在检查云端工作区状态…")
+                probe = self._probe_workspace_dir()
+                choice = self._pause_for_workspace_choice(probe)
+                mode = choice.get("mode")
+                dirname = choice.get("workspace_dir")
+                self._setup_step(
+                    "workspace", "running",
+                    ("正在加入已有工作区" if mode == "join" else "正在创建新工作区")
+                    + f"（/{dirname}）并同步…",
+                )
+                msg = self._setup_workspace_sync(
+                    choice["passphrase"], strategy,
+                    mode=mode, workspace_dir=dirname,
+                )
+                self._setup_step("workspace", "done", msg)
 
             with self._setup_lock:
                 self._setup_complete = True
@@ -1555,12 +1846,18 @@ class AppState:
             with self._setup_lock:
                 self._setup_running = False
                 self._setup_finished_at = time.time()
+                self._setup_awaiting_scope = False
+                self._setup_awaiting_workspace = False
+                self._setup_ws_probe = None
             self.setup_in_progress = False
             self.wake.set()
 
     def _setup_init_alist(self) -> str:
         origin = "http://127.0.0.1:5244"
-        remote_url = origin + "/dav/baidu/notes-pan"
+        workspace_dir = self.config.get("workspace_dir") or DEFAULT_WORKSPACE_DIR
+        if not valid_workspace_dir(workspace_dir):
+            workspace_dir = DEFAULT_WORKSPACE_DIR
+        remote_url = origin + "/dav/baidu/" + quote(workspace_dir, safe="")
         exe = APP_ROOT / "tools" / "alist" / "alist.exe"
         data_dir = APP_ROOT / "tools" / "alist" / "data"
         if not exe.is_file():
@@ -1575,6 +1872,7 @@ class AppState:
             password = secrets.token_urlsafe(18)
         self.config.update({
             "remote_url": remote_url,
+            "workspace_dir": workspace_dir,
             "username": "admin",
             "password_enc": protect_text(password),
             "alist_exe": str(exe),
@@ -1682,7 +1980,8 @@ class AppState:
             raise onboarding.SetupError(f"百度授权成功，但无法访问网盘目录：{detail}")
         acct = self.config.get("baidu_account") or {}
         name = acct.get("baidu_name")
-        return f"已关联百度网盘{f'（{name}）' if name else ''}，目录 /baidu/notes-pan 就绪"
+        wdir = self.config.get("workspace_dir") or DEFAULT_WORKSPACE_DIR
+        return f"已关联百度网盘{f'（{name}）' if name else ''}，目录 /baidu/{wdir} 就绪"
 
     def _setup_scope_options(self, kind: str) -> list:
         ws = self.ws
@@ -1832,18 +2131,39 @@ class AppState:
                     )
         return len(selected), len(unselected)
 
-    def _setup_workspace_sync(self, passphrase: str, strategy=None) -> str:
+    def _setup_workspace_sync(self, passphrase: str, strategy=None,
+                              mode: str = None, workspace_dir: str = None) -> str:
         password = self._current_password()
+        remote_url = self.config.get("remote_url", "")
+        if workspace_dir:
+            workspace_dir = str(workspace_dir).strip()
+            if not valid_workspace_dir(workspace_dir):
+                raise onboarding.SetupError("工作区目录名不合法")
+            remote_url = self._workspace_remote_url(workspace_dir)
+            self.config["workspace_dir"] = workspace_dir
+            self.config["remote_url"] = remote_url
+            try:
+                self._save_config()
+            except Exception:
+                pass
         res = self.login({
-            "remote_url": self.config.get("remote_url", ""),
+            "remote_url": remote_url,
             "username": self.config.get("username", ""),
             "password": password,
             "workspace_passphrase": passphrase,
+            "workspace_mode": mode or "",
         })
         if not res.get("ok"):
             raise onboarding.SetupError(res.get("error") or "登录工作区失败")
         if not self.logged_in or self.engine is None or self.ws is None:
             raise onboarding.SetupError("登录工作区失败：未建立同步引擎")
+        # For a newly created workspace this uploads meta/key.enc right away so
+        # the netdisk directory is marked as "已有工作区" for every other device
+        # (and for other users probing the same netdisk). Best-effort only.
+        try:
+            self.engine.push()
+        except Exception:
+            pass
         strategy_cfg = dict(strategy or {"strategy": "full"})
         strategy_name = strategy_cfg.get("strategy") or "full"
         scope_note = ""
@@ -1881,6 +2201,7 @@ class AppState:
         username = (payload.get("username") or self.config.get("username") or "").strip()
         password = payload.get("password") or ""
         passphrase = payload.get("workspace_passphrase") or ""
+        workspace_mode = str(payload.get("workspace_mode") or "").strip().lower()
         if not remote_url.startswith(("http://", "https://")):
             return {"ok": False, "code": "input", "error": "网盘地址需以 http:// 或 https:// 开头"}
         if not username:
@@ -1942,6 +2263,12 @@ class AppState:
                     return {"ok": False, "code": "workspace_mismatch",
                             "error": "本地工作区与网盘上的工作区不一致，请确认网盘地址或工作区目录"}
             else:
+                if workspace_mode == "join" and not remote_ws_id:
+                    return {"ok": False, "code": "workspace",
+                            "error": "该网盘目录中没有发现已有工作区，无法加入；请改为创建新工作区"}
+                if workspace_mode == "create" and remote_ws_id:
+                    return {"ok": False, "code": "workspace",
+                            "error": "该网盘目录已存在工作区，不能覆盖创建；请改为加入已有工作区，或换一个目录名"}
                 if not passphrase:
                     return {"ok": False, "code": "passphrase",
                             "error": "首次使用请设置工作区口令（用于端到端加密，多设备需一致；加入已有工作区时填原口令）"}
@@ -2657,6 +2984,15 @@ class AppState:
             return {"ok": False, "error": "没有已保存的网盘服务密码，请先重新登录"}
         if self._baidu_auth_thread is not None and self._baidu_auth_thread.is_alive():
             return {"ok": True, "state": self.public_state(), "message": "授权窗口已打开，请完成登录授权"}
+        # Never leave a previous session's browser / local callback listener
+        # behind: it would hold 127.0.0.1:443 and the dedicated Edge profile,
+        # making the next launch hand off and exit immediately.
+        if self._baidu_auth_session is not None:
+            try:
+                self._baidu_auth_session.close()
+            except Exception:
+                pass
+            self._baidu_auth_session = None
         profile_dir = self.data_dir / "baidu-auth-profile"
         session = BaiduBrowserSession(BAIDU_AUTH_URL, profile_dir, timeout=300.0)
         auto = session.start()
@@ -2670,27 +3006,32 @@ class AppState:
 
         def worker():
             deadline = time.time() + 300
-            while time.time() < deadline and not self.stop_evt.is_set():
-                if auto:
-                    code = session.poll_code()
-                    if code:
-                        session.close()
-                        self._set_reauth("waiting",
-                                         "已捕获百度授权码，正在本地换取凭证并保存…")
-                        try:
-                            data = baidu_exchange_code_for_tokens(code)
-                            res = self._complete_baidu_auth(data)
-                        except Exception as e:
-                            res = {"ok": False, "error": f"授权码兑换失败：{e}"}
-                        if not res.get("ok"):
-                            self._set_reauth("error", res.get("error", "授权失败"))
-                        return
-                    if session.exited():
-                        self._set_reauth("error", "授权窗口已关闭，未获取到授权码；请重试或在下方手动粘贴回调地址")
-                        return
-                time.sleep(0.3)
-            session.close()
-            self._set_reauth("error", "等待授权超时，请重试")
+            try:
+                while time.time() < deadline and not self.stop_evt.is_set():
+                    if auto:
+                        code = session.poll_code()
+                        if code:
+                            session.close()
+                            self._set_reauth("waiting",
+                                             "已捕获百度授权码，正在本地换取凭证并保存…")
+                            try:
+                                data = baidu_exchange_code_for_tokens(code)
+                                res = self._complete_baidu_auth(data)
+                            except Exception as e:
+                                res = {"ok": False, "error": f"授权码兑换失败：{e}"}
+                            if not res.get("ok"):
+                                self._set_reauth("error", res.get("error", "授权失败"))
+                            return
+                        if session.exited():
+                            session.close()
+                            self._set_reauth("error", "授权窗口已关闭，未获取到授权码；请重试或在下方手动粘贴回调地址")
+                            return
+                    time.sleep(0.3)
+                session.close()
+                self._set_reauth("error", "等待授权超时，请重试")
+            finally:
+                if self._baidu_auth_session is session:
+                    self._baidu_auth_session = None
 
         self._baidu_auth_thread = threading.Thread(target=worker, name="baidu-auth", daemon=True)
         self._baidu_auth_thread.start()
@@ -3859,6 +4200,13 @@ def create_app(state: AppState, static_dir=None) -> Flask:
         res = state.submit_setup_scope(body())
         if not res.get("ok"):
             return err(res.get("error", "选择同步范围失败"), 400)
+        return jsonify(res)
+
+    @app.post("/api/setup/workspace")
+    def api_setup_workspace():
+        res = state.submit_setup_workspace(body())
+        if not res.get("ok"):
+            return err(res.get("error", "选择工作区失败"), 400)
         return jsonify(res)
 
     @app.post("/api/login")

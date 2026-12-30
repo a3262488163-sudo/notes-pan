@@ -38,6 +38,8 @@ let setupOverlayActive = false;
 let setupManualLogin = false;
 let setupAuthUrlLoaded = false;
 let setupScopeKey = "";
+let setupWsKey = "";
+let setupWsCreateMode = false;
 
 async function api(path, opts = {}) {
   const headers = Object.assign({ "Content-Type": "application/json" }, opts.headers || {});
@@ -513,27 +515,40 @@ function renderSetupStatus(data) {
 
   const running = !!setupData.running;
   const startBtn = $("setup-start");
-  const passph = $("setup-passphrase");
   const err = $("setup-err");
   const anyFailed = steps.some((s) => s.status === "failed");
   if (running) {
     startBtn.disabled = true;
     startBtn.textContent = "初始化中…";
-    passph.disabled = true;
     $("setup-alist-url").disabled = true;
     err.textContent = "";
   } else if (setupData.complete) {
     startBtn.disabled = true;
     startBtn.textContent = "初始化完成";
-    passph.disabled = true;
     $("setup-alist-url").disabled = true;
     err.textContent = "";
   } else {
     startBtn.disabled = false;
     startBtn.textContent = (anyFailed || setupData.error) ? "重试初始化" : "开始初始化并同步";
-    passph.disabled = false;
     $("setup-alist-url").disabled = false;
     err.textContent = setupData.error || "";
+  }
+  // join/create workspace chooser: setup pauses after Baidu binding
+  const aw = setupData.awaiting_workspace;
+  const wsPanel = $("setup-workspace-panel");
+  if (aw && running) {
+    const wsKey = `${aw.dir}:${aw.exists}:${aw.ws_id}:${aw.suggested_dir}`;
+    if (wsKey !== setupWsKey) {
+      setupWsKey = wsKey;
+      setupWsCreateMode = !aw.exists;
+      renderSetupWorkspacePanel(aw);
+    }
+    wsPanel.hidden = false;
+    startBtn.hidden = true;
+  } else {
+    wsPanel.hidden = true;
+    if (!running) setupWsKey = "";
+    startBtn.hidden = false;
   }
   const waiting = !!(running && baiduActive);
   $("setup-waiting-hint").hidden = !waiting;
@@ -570,6 +585,86 @@ function renderSetupStatus(data) {
   } else {
     setupScopeKey = "";
     $("setup-scope-panel").hidden = true;
+  }
+}
+
+function renderSetupWorkspacePanel(aw) {
+  const probe = $("setup-ws-probe");
+  if (aw.exists) {
+    probe.textContent = `检测到云端已有工作区：目录 /${aw.dir}，工作区编号 ${aw.ws_id}。要共享其中的笔记，请输入创建者设置的工作区口令；想用自己的口令，可在下方改用另一个目录创建独立工作区。`;
+  } else {
+    probe.textContent = `未检测到云端工作区（目录 /${aw.dir} 可用）。将创建一个新的加密工作区，请设置目录名与口令。`;
+  }
+  $("setup-ws-dir").value = aw.suggested_dir || aw.dir || "notes-pan";
+  $("setup-join-passphrase").value = "";
+  $("setup-create-passphrase").value = "";
+  $("setup-create-passphrase2").value = "";
+  $("setup-ws-err").textContent = "";
+  applySetupWorkspaceMode();
+}
+
+function applySetupWorkspaceMode() {
+  const aw = (setupData && setupData.awaiting_workspace) || {};
+  const showCreate = setupWsCreateMode || !aw.exists;
+  $("setup-join-form").hidden = showCreate;
+  $("setup-create-form").hidden = !showCreate;
+  $("setup-switch-join").hidden = !(showCreate && aw.exists);
+  $("setup-switch-create").hidden = showCreate || !aw.exists;
+  $("setup-ws-err").textContent = "";
+}
+
+async function submitSetupWorkspace(mode) {
+  const errEl = $("setup-ws-err");
+  errEl.textContent = "";
+  const aw = (setupData && setupData.awaiting_workspace) || {};
+  let payload;
+  let btn;
+  if (mode === "join") {
+    const pass = $("setup-join-passphrase").value;
+    if (pass.length < 6) {
+      errEl.textContent = "请输入至少 6 位的已有工作区口令";
+      return;
+    }
+    payload = { workspace_mode: "join", workspace_passphrase: pass, workspace_dir: aw.dir || "" };
+    btn = $("setup-join-submit");
+  } else {
+    const dir = $("setup-ws-dir").value.trim();
+    const p1 = $("setup-create-passphrase").value;
+    const p2 = $("setup-create-passphrase2").value;
+    if (!dir) {
+      errEl.textContent = "请填写网盘工作区目录名";
+      return;
+    }
+    if (/[\\/:*?"<>|]/.test(dir)) {
+      errEl.textContent = "目录名不能包含 / \\ : * ? \" < > |";
+      return;
+    }
+    if (p1.length < 6) {
+      errEl.textContent = "工作区口令至少 6 位";
+      return;
+    }
+    if (p1 !== p2) {
+      errEl.textContent = "两次输入的口令不一致";
+      return;
+    }
+    payload = { workspace_mode: "create", workspace_passphrase: p1, workspace_dir: dir };
+    btn = $("setup-create-submit");
+  }
+  const label = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = "正在检查并继续…";
+  try {
+    const r = await api("/api/setup/workspace", { method: "POST", body: JSON.stringify(payload) });
+    renderSetupStatus(r);
+    stopSetupPoll();
+    setupPollTimer = setTimeout(async () => {
+      setupPollTimer = null;
+      await refreshSetupStatus();
+    }, 400);
+  } catch (e) {
+    errEl.textContent = e.message || "提交工作区选择失败";
+    btn.disabled = false;
+    btn.textContent = label;
   }
 }
 
@@ -636,6 +731,8 @@ function stopSetupPoll() {
 function openSetup() {
   setupOverlayActive = true;
   setupManualLogin = false;
+  setupWsKey = "";
+  setupWsCreateMode = false;
   $("setup-overlay").hidden = false;
   setupDefaultTimeRange();
   onSetupStrategyChange();
@@ -688,12 +785,7 @@ async function refreshSetupStatus() {
 async function startSetup() {
   const errEl = $("setup-err");
   errEl.textContent = "";
-  const passphrase = $("setup-passphrase").value;
-  if (passphrase.length < 6) {
-    errEl.textContent = "工作区口令至少 6 位（多设备必须一致）";
-    return;
-  }
-  const payload = { workspace_passphrase: passphrase };
+  const payload = {};
   const strategy = setupSelectedStrategy();
   payload.sync_strategy = strategy;
   if (strategy === "time") {
@@ -4607,8 +4699,21 @@ window.addEventListener("DOMContentLoaded", () => {
 
   // first-run setup wizard
   $("setup-start").addEventListener("click", startSetup);
-  $("setup-passphrase").addEventListener("keydown", (ev) => {
-    if (ev.key === "Enter") startSetup();
+  $("setup-join-submit").addEventListener("click", () => submitSetupWorkspace("join"));
+  $("setup-create-submit").addEventListener("click", () => submitSetupWorkspace("create"));
+  $("setup-switch-create").addEventListener("click", () => {
+    setupWsCreateMode = true;
+    applySetupWorkspaceMode();
+  });
+  $("setup-switch-join").addEventListener("click", () => {
+    setupWsCreateMode = false;
+    applySetupWorkspaceMode();
+  });
+  $("setup-join-passphrase").addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter") submitSetupWorkspace("join");
+  });
+  $("setup-create-passphrase2").addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter") submitSetupWorkspace("create");
   });
   $("setup-manual-login").addEventListener("click", setupUseManualLogin);
   $("setup-callback-submit").addEventListener("click", submitSetupBaiduCallback);

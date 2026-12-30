@@ -137,10 +137,42 @@
     <p class="hint">本程序是独立客户端：会在本机启动网盘服务（AList），关联你的百度网盘账号后，直接从百度网盘同步云端工作区的全部数据，不依赖其他电脑。</p>
     <div id="setup-steps" class="setup-steps"></div>
     <div class="setup-form">
-      <label>工作区口令（端到端加密，不是百度/AList 密码）
-        <input id="setup-passphrase" type="password" autocomplete="off" placeholder="至少 6 位；已有云端工作区必须填原设备设置的同一口令" />
-      </label>
-      <p class="hint setup-pass-hint">首次创建新工作区时自设并牢记；加入已有工作区必须填原口令（旧设备首次登录时填的那个）。云端只保存由该口令加密的工作区密钥，口令本身不上传、也无法找回。</p>
+      <div id="setup-workspace-panel" class="setup-workspace-panel" hidden>
+        <div id="setup-ws-probe" class="setup-ws-probe"></div>
+        <div id="setup-join-form" hidden>
+          <label>已有工作区口令（端到端加密，不是百度/AList 密码）
+            <input id="setup-join-passphrase" type="password" autocomplete="off" placeholder="输入该工作区创建者设置的原口令" />
+          </label>
+          <p class="hint">当前网盘目录已有一个加密工作区。加入需要创建者设置的原始口令；口令不对无法解密其中任何数据。</p>
+          <div class="modal-actions">
+            <span class="spacer"></span>
+            <button id="setup-join-submit" class="primary">加入工作区并继续</button>
+          </div>
+          <div class="setup-ws-switch">
+            <button id="setup-switch-create" class="linklike" type="button">不加入，用另一个目录创建我的独立工作区</button>
+          </div>
+        </div>
+        <div id="setup-create-form" hidden>
+          <label>网盘工作区目录名（一个目录对应一个独立工作区）
+            <input id="setup-ws-dir" autocomplete="off" placeholder="notes-pan" />
+          </label>
+          <label>设置新工作区口令（至少 6 位，端到端加密，不是百度/AList 密码）
+            <input id="setup-create-passphrase" type="password" autocomplete="off" />
+          </label>
+          <label>再次确认口令
+            <input id="setup-create-passphrase2" type="password" autocomplete="off" />
+          </label>
+          <p class="hint">口令只存在本机，用于包裹（加密）云端的工作区密钥；口令本身不上传、忘记后无法找回。同一工作区的其他设备必须使用完全相同的口令。</p>
+          <div class="modal-actions">
+            <span class="spacer"></span>
+            <button id="setup-create-submit" class="primary">创建新工作区并继续</button>
+          </div>
+          <div class="setup-ws-switch">
+            <button id="setup-switch-join" class="linklike" type="button" hidden>返回加入已有工作区</button>
+          </div>
+        </div>
+        <div class="err" id="setup-ws-err"></div>
+      </div>
       <div class="setup-strategy">
         <div class="setup-strategy-title">初始同步策略</div>
         <label class="radio"><input type="radio" name="setup-strategy" value="full" checked /> <span>全量同步（默认）：拉取云端全部文档与元数据</span></label>
